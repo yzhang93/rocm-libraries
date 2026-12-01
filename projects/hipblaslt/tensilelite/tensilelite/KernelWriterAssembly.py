@@ -11778,6 +11778,10 @@ class KernelWriterAssembly(KernelWriter):
             loadList.append([-1, 0, extArgOffset - (needActTypeArg * 4)])  # Need to start a new loadAllKernArg cause the argument is not consecutively anymore.
         else:
           loadList.append([-1, 0, extArgOffset])   # Need to start a new loadAllKernArg cause the argument is not consecutively anymore.
+        if self.states.useGateResidual:
+          gateLoadSize = (self.states.numSgprAddressGate + self.states.GateType + self.states.GateStride) * 4
+          loadList.append([self.sgprs["AddressGate"], gateLoadSize, extArgOffset])
+        extArgOffset += self.states.userArgsInfo.gateSize
         # Start reading arguments
         loadModuleExt = Module("Count Inst")
         for loadInfo in loadList:
@@ -18086,6 +18090,9 @@ class KernelWriterAssembly(KernelWriter):
           loadList.append([-1, 0, extArgOffset - (needActTypeArg * 4)])
       else:
         loadList.append([-1, 0, extArgOffset])
+      if self.states.useGateResidual:
+        gateLoadSize = (self.states.numSgprAddressGate + self.states.GateType + self.states.GateStride) * 4
+        loadList.append([self.sgprs["AddressGate"], gateLoadSize, extArgOffset])
       for loadInfo in loadList:
         if loadInfo[0] == -1:
           continue

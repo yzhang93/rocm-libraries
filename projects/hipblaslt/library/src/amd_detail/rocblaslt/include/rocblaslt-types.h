@@ -786,10 +786,25 @@ struct RocblasltFusedEpilogueInfo
     int64_t                      a2aExtent         = 0;
     hipblasLtA2ACompletionMode_t a2aCompletionMode = HIPBLASLT_A2A_COMPLETION_IN_KERNEL_FULL;
     uint32_t                     commChannel       = 0;
+    // HIPBLASLT_FUSEABLE_EPILOGUE_GATE_EXT, independent of mode: 0 without the stage,
+    // otherwise RocblasltContractionProblem::gate_mode. HIPBLASLT_DATATYPE_INVALID
+    // and zero sizes mean the defaults derived from D.
+    int         gateMode        = 0;
+    const void* gatePtr         = nullptr;
+    hipDataType gateType        = HIPBLASLT_DATATYPE_INVALID;
+    int64_t     gateLd          = 0;
+    int64_t     gateBatchStride = 0;
     // A descriptor carries stages of the side it is not attached to, or both
     // sides carry an all-to-all.
     bool misattached = false;
 };
+
+// Sets prob's gate from info, with the defaults taken from prob's D. A no-op without the
+// stage. With requirePointer, a gate stage without a pointer is an error; solution
+// selection does not need the pointer.
+rocblaslt_status rocblaslt_apply_fused_gate(const RocblasltFusedEpilogueInfo& info,
+                                            RocblasltContractionProblem&      prob,
+                                            bool                              requirePointer);
 
 // Returns false when both descriptors are nullptr.
 bool rocblaslt_resolve_fused_epilogue(const struct hipblasLtFusionDescriptor* epilogue,

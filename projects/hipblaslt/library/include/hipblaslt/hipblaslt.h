@@ -131,13 +131,24 @@ typedef enum {
  *  stats, RMSNorm scale-apply, AMax, requant) and for the gated linear units, which compose
  *  by their own rules. All-to-all is the collective family: a single stage that does not
  *  compose with any other, so adding a companion stage is rejected at ``Add`` time.
+ *  The external gate is a single stage that composes only with the activation selected by
+ *  ``HIPBLASLT_MATMUL_DESC_EPILOGUE``.
  *
  *  Epilogue stages stay below ``64``; values from ``64`` belong to
  *  ``hipblasLtFuseablePrologue_t``.
  */
 typedef enum {
   HIPBLASLT_FUSEABLE_EPILOGUE_A2A_PREFIX = 7, /**<Collective family: redistribute a leading run of D's free-0 (feature) positions across the ranks of the registered device communicator, from the GEMM's own store path. Single stage; not chainable. The ``PREFIX`` suffix names the dispatch criterion - the exported region is the positional run ``[0, AM)`` given by ``HIPBLASLT_FUSION_A2A_EXTENT``.*/
+  HIPBLASLT_FUSEABLE_EPILOGUE_GATE_EXT = 8, /**<Elementwise gate: with ``x = Activation(alpha * A * B + beta * C)``, store ``D = gate * x`` (``HIPBLASLT_FUSION_GATE_MULTIPLY_EXT``, the default) or ``D = gate * x + gate`` (``HIPBLASLT_FUSION_GATE_RESIDUAL_EXT``). The gate is a tensor with the shape of D, given by ``HIPBLASLT_FUSION_GATE_POINTER_EXT``. The activation is the one selected by ``HIPBLASLT_MATMUL_DESC_EPILOGUE``, which may be ``HIPBLASLT_EPILOGUE_DEFAULT`` or an activation without bias or aux. Single stage; not chainable.*/
 } hipblasLtFuseableEpilogue_t;
+
+/*! \ingroup types_module
+ *  \brief How ``HIPBLASLT_FUSEABLE_EPILOGUE_GATE_EXT`` applies the gate.
+ */
+typedef enum {
+  HIPBLASLT_FUSION_GATE_RESIDUAL_EXT = 1, /**<``D = gate * x + gate``.*/
+  HIPBLASLT_FUSION_GATE_MULTIPLY_EXT = 2, /**<``D = gate * x``.*/
+} hipblasLtFusionGateMode_t;
 
 /*! \ingroup types_module
  *  \brief Stages that can be selected on a fused prologue.
@@ -170,6 +181,11 @@ typedef enum {
   HIPBLASLT_FUSION_COMM_CHANNEL = 16, /**<Optional, default ``0``. Which of the communicator's ``nChannels`` flag channels this operation uses. Concurrent operations need distinct channels and disjoint queue sets; those on different streams additionally need separate handles, since a ``hipblasLtHandle_t`` is not safe for concurrent use across multiple HIP streams. Reuse requires every rank's previous operation on the channel to have retired, which a stream sync does not establish; recv buffers carry the same requirement. Epilogue and prologue operations share the channels, so the reuse rule applies across both. Every rank of one launch group must pass the same channel, which the library cannot verify. Data type: ``uint32_t``.*/
   HIPBLASLT_FUSION_A2A_PEER_B_PTRS = 17, /**<Required on a prologue. Host array of ``world`` pointers in rank order; entry ``j`` is the address, in this process, of rank ``j``'s B. The entry ``j == rank`` is not used and may be null; this rank's B is the one passed to ``hipblasLtMatmul``, and it must be the allocation every peer holds as its entry ``rank``, which the library does not check. Each rank's B holds ``world * N * (K / world)`` elements of B's type laid out ``[destination, token, k]`` with k contiguous; block ``d`` is the part rank ``d`` consumes. The B layout passed to the matmul is nominal (``K x N``, column-major, ``ldb == K``) and does not describe this memory. This is the layout of an epilogue's receive buffer with ``AM == K``, so B can be allocated and IPC-mapped the same way. Every rank's B must be written and visible to its peers before any rank launches, which the library does not establish: for example, each rank synchronizes the stream that writes its B and then joins a host barrier. Once this rank's stream is synchronized after the call, its B may be overwritten. Data type: ``void* const*``.*/
   HIPBLASLT_FUSION_A2A_GATHER_BUFFER = 18, /**<Required on a prologue. Device buffer of at least ``N * K`` elements of B's type that receives the blocks gathered from the other ranks. Its base must be 128-byte aligned and it must not overlap A, B, C, or D. Its contents after the call are undefined. Data type: ``void*``.*/
+  HIPBLASLT_FUSION_GATE_MODE_EXT = 19, /**<Optional, default ``HIPBLASLT_FUSION_GATE_MULTIPLY_EXT``. How the gate stage applies the gate. Participates in solution selection. Data type: ``hipblasLtFusionGateMode_t``.*/
+  HIPBLASLT_FUSION_GATE_POINTER_EXT = 20, /**<Required by the gate stage. A device pointer to the gate; with grouped layouts (``HIPBLASLT_BATCH_MODE_GROUPED``), a device array of ``groupCount`` pointers, one per group, like the matrix arguments of ``hipblasLtMatmul``. The pointer is read at each ``hipblasLtMatmul``, so it may change between calls without a new heuristic query. Data type: ``const void*``.*/
+  HIPBLASLT_FUSION_GATE_DATA_TYPE_EXT = 21, /**<Optional, default the type of D. Participates in solution selection. Data type: ``hipDataType``.*/
+  HIPBLASLT_FUSION_GATE_LD_EXT = 22, /**<Optional, default ``0``: the leading dimension of D, per group with grouped layouts. Data type: ``int64_t``.*/
+  HIPBLASLT_FUSION_GATE_BATCH_STRIDE_EXT = 23, /**<Optional, default ``0``: the leading dimension times the columns of D. Not used with grouped layouts. Data type: ``int64_t``.*/
 } hipblasLtFusionAttribute_t;
 
 /*! \ingroup types_module

@@ -438,8 +438,9 @@ class SignatureDefault(Signature):
             signature.addArg("gateType", SVK.SIG_VALUE,        "u32")
             for i in range(0, writer.states.gate.numSgprStrides):
                 signature.addArg("strideG%u"%i, SVK.SIG_VALUE, "u32")
-        # Gate is not part of the grouped-gemm UserArgs struct (totalSize); it is
-        # delivered via the normal kernarg above, so gate adds nothing to totalSize.
+            # Device user arguments of a gate kernel end with the gate address, type and
+            # strides, after the activation fields.
+            userArgumentsInfo.gateSize = 8 + 4 + 4 * writer.states.gate.numSgprStrides
 
         if userArgumentsInfo.factorDimSize == 4:
             signature.addArg("factorDim", SVK.SIG_VALUE, "u32")

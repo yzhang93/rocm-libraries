@@ -986,6 +986,10 @@ RocblasltContractionProblem construct_rocblaslt_problem(rocblaslt_handle        
     problem.fused_a2a_world     = handle ? handle->device_comm_world : 0;
     problem.fused_a2a_rank      = handle ? handle->device_comm_rank : 0;
     problem.fused_a2a_peer_flag = handle ? handle->device_comm_peer_flags : nullptr;
+
+    RocblasltFusedEpilogueInfo fusedInfo;
+    if(rocblaslt_resolve_fused_epilogue(problem.fused_epilogue, problem.fused_prologue, fusedInfo))
+        rocblaslt_apply_fused_gate(fusedInfo, problem, false);
 #endif
 
     return problem;

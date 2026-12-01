@@ -37,6 +37,28 @@
 
 #include <hip/hip_runtime_api.h>
 
+#if HIPBLASLT_HAS_GEMM_A2A_FUSION
+rocblaslt_status rocblaslt_apply_fused_gate(const RocblasltFusedEpilogueInfo& info,
+                                            RocblasltContractionProblem&      prob,
+                                            bool                              requirePointer)
+{
+    if(info.gateMode == 0)
+        return rocblaslt_status_success;
+    if(requirePointer && info.gatePtr == nullptr)
+    {
+        log_error(__func__, "the gate stage needs HIPBLASLT_FUSION_GATE_POINTER_EXT");
+        return rocblaslt_status_invalid_pointer;
+    }
+    const size_t ld        = info.gateLd ? info.gateLd : prob.col_stride_d;
+    prob.gate              = info.gatePtr;
+    prob.gate_mode         = info.gateMode;
+    prob.gate_type         = info.gateType == HIPBLASLT_DATATYPE_INVALID ? prob.d_type : info.gateType;
+    prob.col_stride_gate   = ld;
+    prob.batch_stride_gate = info.gateBatchStride ? info.gateBatchStride : ld * prob.n;
+    return rocblaslt_status_success;
+}
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -253,6 +275,14 @@ rocblaslt_status rocblaslt_matmul_impl(const rocblaslt_handle       handle,
 
     if(fused_a2a_lacks_sdma_queues(problem))
         return rocblaslt_status_invalid_value;
+
+    RocblasltFusedEpilogueInfo fusedInfo;
+    if(rocblaslt_resolve_fused_epilogue(problem.fused_epilogue, problem.fused_prologue, fusedInfo))
+    {
+        if(auto status = rocblaslt_apply_fused_gate(fusedInfo, problem, true);
+           status != rocblaslt_status_success)
+            return status;
+    }
 #endif
 
     // Ends right after the launch, recording the completion of a probe it ran.
@@ -835,6 +865,18 @@ rocblaslt_status
                                         effective_uniform_summation_order(handle, matmul_descr[i])});
         problems.back().int4EncodingA = matmul_descr[i]->int4_encoding_a_ext;
         problems.back().deviceScalarAlpha = deviceScalarAlpha;
+#if HIPBLASLT_HAS_GEMM_A2A_FUSION
+        RocblasltFusedEpilogueInfo fusedInfo;
+        if(rocblaslt_resolve_fused_epilogue(
+               matmul_descr[i]->fused_epilogue, matmul_descr[i]->fused_prologue, fusedInfo))
+            rocblaslt_apply_fused_gate(fusedInfo, problems.back(), false);
+        // The kernel is chosen from group 0.
+        if(problems.back().gate_mode != problems.front().gate_mode)
+        {
+            log_error(__func__, "all groups must use the same gate mode");
+            return rocblaslt_status_invalid_value;
+        }
+#endif
     }
     return groupedGemmCreate(problems, gemmData, gemmCount);
 }

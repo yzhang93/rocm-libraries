@@ -14,6 +14,7 @@
 #include "rocblaslt.h"
 #include "rocblaslt_mat_utils.hpp"
 #include "tensile_host.hpp"
+#include "tensile_type_map.hpp"
 #include "utility.hpp"
 
 #include <hip/hip_runtime.h>
@@ -109,6 +110,27 @@ namespace
     };
     static_assert(sizeof(GroupedRecordMX) == 228, "grouped MX record layout changed");
 
+    // The record gate kernels read: the gate fields follow the activation fields
+    // (TensileLite UserArgumentsInfo::gateSize).
+    template <typename Base>
+    struct __attribute__((packed)) GroupedRecordGate : Base
+    {
+        void*    gate;
+        uint32_t gateType;
+        uint32_t strideGate1;
+        uint32_t strideGate2;
+    };
+    static_assert(sizeof(GroupedRecordGate<GroupedRecord>) == 216, "grouped gate record layout changed");
+    static_assert(sizeof(GroupedRecordGate<GroupedRecordMX>) == 248,
+                  "grouped MX gate record layout changed");
+
+    template <typename Record>
+    constexpr bool kRecordIsMX = std::is_same_v<Record, GroupedRecordMX>
+                                 || std::is_same_v<Record, GroupedRecordGate<GroupedRecordMX>>;
+    template <typename Record>
+    constexpr bool kRecordHasGate = std::is_same_v<Record, GroupedRecordGate<GroupedRecord>>
+                                    || std::is_same_v<Record, GroupedRecordGate<GroupedRecordMX>>;
+
     constexpr size_t kRecordAlignment = 256;
     // Used for the reduction dimension when neither a scalar K nor an average hint is set.
     // It only steers selection and split-K; any value gives correct results.
@@ -158,11 +180,39 @@ namespace
         return format >= 0 && rocblaslt_mx_scale_layout_ok(need, format);
     }
 
-    size_t recordBytes(int groupCount, bool mx)
+    size_t recordBytes(int groupCount, bool mx, bool gate)
     {
-        size_t bytes = (mx ? sizeof(GroupedRecordMX) : sizeof(GroupedRecord))
-                       * static_cast<size_t>(groupCount);
+        size_t record = gate ? (mx ? sizeof(GroupedRecordGate<GroupedRecordMX>)
+                                   : sizeof(GroupedRecordGate<GroupedRecord>))
+                             : (mx ? sizeof(GroupedRecordMX) : sizeof(GroupedRecord));
+        size_t bytes  = record * static_cast<size_t>(groupCount);
         return (bytes + kRecordAlignment - 1) / kRecordAlignment * kRecordAlignment;
+    }
+
+    // The gate stage of desc's fused epilogue; mode is 0 without one. ptrs is the device
+    // array of per-group gate pointers.
+    struct GateInfo
+    {
+        int                mode = 0;
+        const void* const* ptrs = nullptr;
+        hipDataType        type = HIPBLASLT_DATATYPE_INVALID;
+        int64_t            ld   = 0;
+    };
+
+    GateInfo fusedGate(rocblaslt_matmul_desc desc)
+    {
+        GateInfo gate;
+#if HIPBLASLT_HAS_GEMM_A2A_FUSION
+        RocblasltFusedEpilogueInfo info;
+        if(rocblaslt_resolve_fused_epilogue(desc->fused_epilogue, desc->fused_prologue, info))
+        {
+            gate.mode = info.gateMode;
+            gate.ptrs = static_cast<const void* const*>(info.gatePtr);
+            gate.type = info.gateType;
+            gate.ld   = info.gateLd;
+        }
+#endif
+        return gate;
     }
 
     bool isGrouped(rocblaslt_matrix_layout l)
@@ -246,11 +296,13 @@ namespace
                       "same on A and B");
             return rocblaslt_status_invalid_value;
         }
-        if(desc->epilogue != ROCBLASLT_EPILOGUE_DEFAULT || desc->bias || desc->e
+        if(is_bias_enabled(desc->epilogue) || is_e_enabled(desc->epilogue)
+           || is_grad_enabled(desc->epilogue) || desc->bias || desc->e
            || (!mx && (desc->scaleA || desc->scaleB)) || desc->scaleC || desc->scaleD
            || desc->scaleE || desc->amaxD)
         {
-            log_error(__func__, "grouped GEMM does not support epilogues or scaling other than MX");
+            log_error(__func__,
+                      "grouped GEMM supports activation epilogues and MX scaling only");
             return rocblaslt_status_invalid_value;
         }
 #if HIPBLASLT_HAS_GEMM_A2A_FUSION
@@ -560,6 +612,9 @@ namespace
         int32_t            mxBlock;
         int32_t            mxKBlockMultiple;
         int32_t            mxFreeMultiple;
+        // Gate only: per-group gate pointers and a leading dimension, 0 for D's.
+        const void* const* gatePtrs;
+        int64_t            gateLd;
     };
 
     __device__ int64_t loadDim(const void* array, int32_t width, int64_t uniform, int g)
@@ -645,20 +700,29 @@ namespace
         memset(r.beta, 0, sizeof(r.beta));
         memcpy(r.alpha, &alpha, sizeof(alpha));
         memcpy(r.beta, &beta, sizeof(beta));
-        if constexpr(std::is_same_v<Record, GroupedRecordMX>)
+        if constexpr(kRecordIsMX<Record>)
         {
             r.mxsa = const_cast<void*>(args.aScalePtrs[g]);
             r.mxsb = const_cast<void*>(args.bScalePtrs[g]);
             mxScaleStrides(args, k, m, args.transA, r.strideMXSA1, r.strideMXSA2);
             mxScaleStrides(args, k, n, !args.transB, r.strideMXSB1, r.strideMXSB2);
         }
+        if constexpr(kRecordHasGate<Record>)
+        {
+            int64_t ldGate = args.gateLd ? args.gateLd : ldD;
+            r.gate         = const_cast<void*>(args.gatePtrs[g]);
+            r.strideGate1  = static_cast<uint32_t>(ldGate);
+            r.strideGate2  = static_cast<uint32_t>(ldGate * n);
+        }
         records[g] = r;
     }
 
-    // MX record with the fields from alpha on taken from the standard record.
-    GroupedRecordMX mxTemplate(const GroupedRecord& t)
+    // Record whose fields from alpha on are taken from the standard record; gateType is
+    // the TensileLite data type of the gate.
+    template <typename Record>
+    Record recordTemplate(const GroupedRecord& t, uint32_t gateType)
     {
-        GroupedRecordMX r{};
+        Record r{};
         r.batch          = t.batch;
         r.scaleA         = t.scaleA;
         r.scaleB         = t.scaleB;
@@ -674,7 +738,28 @@ namespace
         r.act0           = t.act0;
         r.act1           = t.act1;
         r.activationType = t.activationType;
+        if constexpr(kRecordHasGate<Record>)
+            r.gateType = gateType;
         return r;
+    }
+
+    template <typename Record>
+    hipError_t launchPack(const GroupedRecord& templ,
+                          uint32_t             gateType,
+                          const PackArgs&      args,
+                          void*                records,
+                          hipStream_t          stream)
+    {
+        unsigned block = 256;
+        unsigned grid  = (static_cast<unsigned>(args.groupCount) + block - 1) / block;
+        return rocblaslt_launch_kernel(&packGroupedRecords<Record>,
+                                       dim3(grid),
+                                       dim3(block),
+                                       0,
+                                       stream,
+                                       recordTemplate<Record>(templ, gateType),
+                                       args,
+                                       static_cast<Record*>(records));
     }
 
     // Launch state built on the first hipblasLtMatmul and reused while nothing it depends
@@ -692,6 +777,11 @@ namespace
         rocblaslt_compute_type computeType;
         bool                   mx = false;
         Placeholders           placeholders;
+        rocblaslt_epilogue     epilogue = ROCBLASLT_EPILOGUE_DEFAULT;
+        float                  act0     = 0.f;
+        float                  act1     = 0.f;
+        int                    gateMode = 0;
+        hipDataType            gateType = HIPBLASLT_DATATYPE_INVALID;
 
         std::shared_ptr<void> gemmData;
         GroupedRecord         templ;
@@ -733,7 +823,7 @@ rocblaslt_status
         desc->grouped_hints_set = true;
         desc->grouped_launch.reset();
 
-        const size_t recBytes = recordBytes(groups, isMX(desc));
+        const size_t recBytes = recordBytes(groups, isMX(desc), fusedGate(desc).mode != 0);
         if(pref->max_workspace_bytes < recBytes)
         {
             log_api(__func__, "workspace too small for grouped records", recBytes);
@@ -859,8 +949,14 @@ rocblaslt_status rocblaslt_grouped_matmul(rocblaslt_handle             handle,
         log_error(__func__, "the algo expects a different MX scale layout than the scale mode");
         return rocblaslt_status_invalid_value;
     }
+    const GateInfo gate = fusedGate(desc);
+    if(gate.mode != 0 && gate.ptrs == nullptr)
+    {
+        log_error(__func__, "the gate stage needs the array of per-group gate pointers");
+        return rocblaslt_status_invalid_pointer;
+    }
     workspaceSizeInBytes = clampWorkspaceSize(__func__, workspaceSizeInBytes);
-    const size_t recBytes = recordBytes(groups, mx);
+    const size_t recBytes = recordBytes(groups, mx, gate.mode != 0);
     if(workspace == nullptr || workspaceSizeInBytes < recBytes)
     {
         log_error(__func__, "workspace too small for grouped records", recBytes);
@@ -882,7 +978,10 @@ rocblaslt_status rocblaslt_grouped_matmul(rocblaslt_handle             handle,
                      && launch->opB == desc->op_B && launch->typeA == matA->type
                      && launch->typeB == matB->type && launch->typeC == matC->type
                      && launch->typeD == matD->type && launch->computeType == desc->compute_type
-                     && launch->mx == mx && launch->placeholders == bound;
+                     && launch->mx == mx && launch->placeholders == bound
+                     && launch->epilogue == desc->epilogue && launch->act0 == desc->act0
+                     && launch->act1 == desc->act1 && launch->gateMode == gate.mode
+                     && launch->gateType == gate.type;
         if(!reuse)
         {
             launch = std::make_shared<GroupedLaunch>();
@@ -955,6 +1054,11 @@ rocblaslt_status rocblaslt_grouped_matmul(rocblaslt_handle             handle,
             launch->computeType   = desc->compute_type;
             launch->mx            = mx;
             launch->placeholders  = bound;
+            launch->epilogue      = desc->epilogue;
+            launch->act0          = desc->act0;
+            launch->act1          = desc->act1;
+            launch->gateMode      = gate.mode;
+            launch->gateType      = gate.type;
             desc->grouped_launch  = launch;
         }
 
@@ -994,27 +1098,25 @@ rocblaslt_status rocblaslt_grouped_matmul(rocblaslt_handle             handle,
             args.betaPtr   = beta;
         }
 
+        uint32_t gateType = 0;
+        if(gate.mode != 0)
+        {
+            args.gatePtrs = gate.ptrs;
+            args.gateLd   = gate.ld;
+            gateType      = static_cast<uint32_t>(hipDataType_to_tensile_type(
+                gate.type == HIPBLASLT_DATATYPE_INVALID ? matD->type : gate.type));
+        }
+
         // The launch's own status: hipGetLastError would also return an error the
         // caller left pending, and fail a matmul that ran.
-        unsigned         block = 256;
-        unsigned         grid  = (static_cast<unsigned>(groups) + block - 1) / block;
         const hipError_t packed
-            = mx ? rocblaslt_launch_kernel(&packGroupedRecords<GroupedRecordMX>,
-                                           dim3(grid),
-                                           dim3(block),
-                                           0,
-                                           stream,
-                                           mxTemplate(launch->templ),
-                                           args,
-                                           static_cast<GroupedRecordMX*>(workspace))
-                 : rocblaslt_launch_kernel(&packGroupedRecords<GroupedRecord>,
-                                           dim3(grid),
-                                           dim3(block),
-                                           0,
-                                           stream,
-                                           launch->templ,
-                                           args,
-                                           static_cast<GroupedRecord*>(workspace));
+            = gate.mode != 0
+                  ? (mx ? launchPack<GroupedRecordGate<GroupedRecordMX>>(
+                              launch->templ, gateType, args, workspace, stream)
+                        : launchPack<GroupedRecordGate<GroupedRecord>>(
+                              launch->templ, gateType, args, workspace, stream))
+                  : (mx ? launchPack<GroupedRecordMX>(launch->templ, 0, args, workspace, stream)
+                        : launchPack<GroupedRecord>(launch->templ, 0, args, workspace, stream));
         if(packed != hipSuccess)
         {
             log_error(__func__, "failed to launch the grouped record pack kernel");

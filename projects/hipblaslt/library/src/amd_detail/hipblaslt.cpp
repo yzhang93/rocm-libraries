@@ -367,6 +367,13 @@ struct hipblasLtFusionDescriptor
     // HIPBLASLT_FUSEABLE_PROLOGUE_A2A_PREFIX parameters.
     std::vector<void*> a2a_peer_b_ptrs;
     void*              a2a_gather_buffer = nullptr;
+
+    // HIPBLASLT_FUSEABLE_EPILOGUE_GATE_EXT parameters.
+    hipblasLtFusionGateMode_t gate_mode         = HIPBLASLT_FUSION_GATE_MULTIPLY_EXT;
+    const void*               gate_ptr          = nullptr;
+    hipDataType               gate_type         = HIPBLASLT_DATATYPE_INVALID;
+    int64_t                   gate_ld           = 0;
+    int64_t                   gate_batch_stride = 0;
 };
 
 namespace
@@ -392,6 +399,7 @@ namespace
         switch(stage)
         {
         case HIPBLASLT_FUSEABLE_EPILOGUE_A2A_PREFIX:
+        case HIPBLASLT_FUSEABLE_EPILOGUE_GATE_EXT:
             return true;
         }
         return false;
@@ -417,9 +425,11 @@ namespace
     {
         if(desc->stages.empty())
             return true;
-        if(stage == HIPBLASLT_FUSEABLE_EPILOGUE_A2A_PREFIX)
+        if(stage == HIPBLASLT_FUSEABLE_EPILOGUE_A2A_PREFIX
+           || stage == HIPBLASLT_FUSEABLE_EPILOGUE_GATE_EXT)
             return false;
-        return !fused_epilogue_has_stage(desc, HIPBLASLT_FUSEABLE_EPILOGUE_A2A_PREFIX);
+        return !fused_epilogue_has_stage(desc, HIPBLASLT_FUSEABLE_EPILOGUE_A2A_PREFIX)
+               && !fused_epilogue_has_stage(desc, HIPBLASLT_FUSEABLE_EPILOGUE_GATE_EXT);
     }
 
     // Every stage present must have the parameters it cannot run without. World
@@ -697,6 +707,14 @@ bool rocblaslt_resolve_fused_epilogue(const hipblasLtFusionDescriptor* epilogue,
     out.a2aExtent         = desc->a2a_extent;
     out.a2aCompletionMode = desc->a2a_completion;
     out.commChannel       = desc->comm_channel;
+    if(epilogue && fused_epilogue_has_stage(epilogue, HIPBLASLT_FUSEABLE_EPILOGUE_GATE_EXT))
+    {
+        out.gateMode        = static_cast<int>(epilogue->gate_mode);
+        out.gatePtr         = epilogue->gate_ptr;
+        out.gateType        = epilogue->gate_type;
+        out.gateLd          = epilogue->gate_ld;
+        out.gateBatchStride = epilogue->gate_batch_stride;
+    }
     return true;
 }
 
@@ -1314,6 +1332,67 @@ try
             break;
         }
         desc->a2a_gather_buffer = buffer;
+        break;
+    }
+    case HIPBLASLT_FUSION_GATE_MODE_EXT:
+    {
+        hipblasLtFusionGateMode_t mode = HIPBLASLT_FUSION_GATE_MULTIPLY_EXT;
+        if(sizeInBytes < sizeof(mode))
+        {
+            log_error(__func__, "invalid gate mode buf size", sizeInBytes);
+            status = HIPBLAS_STATUS_INVALID_VALUE;
+            break;
+        }
+        memcpy(&mode, buf, sizeof(mode));
+        if(mode != HIPBLASLT_FUSION_GATE_MULTIPLY_EXT && mode != HIPBLASLT_FUSION_GATE_RESIDUAL_EXT)
+        {
+            log_error(__func__, "unsupported gate mode", (int)mode);
+            status = HIPBLAS_STATUS_INVALID_VALUE;
+            break;
+        }
+        desc->gate_mode = mode;
+        break;
+    }
+    case HIPBLASLT_FUSION_GATE_POINTER_EXT:
+    {
+        if(sizeInBytes < sizeof(void*))
+        {
+            log_error(__func__, "invalid gate pointer buf size", sizeInBytes);
+            status = HIPBLAS_STATUS_INVALID_VALUE;
+            break;
+        }
+        memcpy(&desc->gate_ptr, buf, sizeof(desc->gate_ptr));
+        break;
+    }
+    case HIPBLASLT_FUSION_GATE_DATA_TYPE_EXT:
+    {
+        if(sizeInBytes < sizeof(hipDataType))
+        {
+            log_error(__func__, "invalid gate data type buf size", sizeInBytes);
+            status = HIPBLAS_STATUS_INVALID_VALUE;
+            break;
+        }
+        memcpy(&desc->gate_type, buf, sizeof(desc->gate_type));
+        break;
+    }
+    case HIPBLASLT_FUSION_GATE_LD_EXT:
+    case HIPBLASLT_FUSION_GATE_BATCH_STRIDE_EXT:
+    {
+        int64_t value = 0;
+        if(sizeInBytes < sizeof(value))
+        {
+            log_error(__func__, "invalid gate size buf size", sizeInBytes);
+            status = HIPBLAS_STATUS_INVALID_VALUE;
+            break;
+        }
+        memcpy(&value, buf, sizeof(value));
+        if(value < 0)
+        {
+            log_error(__func__, "gate leading dimension and batch stride must not be negative");
+            status = HIPBLAS_STATUS_INVALID_VALUE;
+            break;
+        }
+        (attr == HIPBLASLT_FUSION_GATE_LD_EXT ? desc->gate_ld : desc->gate_batch_stride) = value;
         break;
     }
     default:
