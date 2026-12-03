@@ -170,6 +170,7 @@ namespace
     // tile count at byte 0, then one (group, tile within the group) uint32 pair per tile from
     // byte 16. With it the grouped kernels find their group with one load instead of a search.
     constexpr uint32_t kTileTableFlag       = 1u << 29;
+    constexpr int      kTileTableBlocks     = 8;
     constexpr int      kTileTableThreads    = 1024;
     constexpr int      kTileTableMaxGroups  = 4096;
     constexpr int      kTileTableHeaderU32s = 4;
@@ -440,19 +441,20 @@ namespace
     // The tile table an algo would use with the bound placeholders: room for every tile of
     // the grid. use stays false; the caller sets it if the workspace has room. The search
     // covers 64 groups per chunk and a few chunks cost less than building the table, so it
-    // is used above kTileTableMinGroups groups. Prototype switch for A/B runs:
-    // HIPBLASLT_GROUPED_TILE_TABLE=0 never, 1 (default) above the minimum, 2 always.
+    // is used above kTileTableMinGroups groups. HIPBLASLT_GROUPED_TILE_TABLE=0 turns it off.
     TileTable tileTableFor(rocblaslt_handle             handle,
                            const rocblaslt_matmul_algo& algo,
                            const Placeholders&          bound,
                            int                          groups)
     {
-        constexpr int kTileTableMinGroups = 128;
-        TileTable     t;
-        const char*   env  = std::getenv("HIPBLASLT_GROUPED_TILE_TABLE");
-        const int     mode = env ? std::atoi(env) : 1;
-        int           mt0 = 0, mt1 = 0;
-        if(mode == 0 || (mode == 1 && groups <= kTileTableMinGroups) || groups > kTileTableMaxGroups
+        constexpr int     kTileTableMinGroups = 128;
+        static const bool disabled            = [] {
+            const char* env = std::getenv("HIPBLASLT_GROUPED_TILE_TABLE");
+            return env && std::atoi(env) == 0;
+        }();
+        TileTable t;
+        int       mt0 = 0, mt1 = 0;
+        if(disabled || groups <= kTileTableMinGroups || groups > kTileTableMaxGroups
            || !getMacroTileFromAlgoIndex(handle, algo, mt0, mt1))
             return t;
         const int64_t tiles = bound.tiles(groups, mt0, mt1);
@@ -678,12 +680,10 @@ namespace
         s2             = static_cast<uint32_t>(blocks * free);
     }
 
-    // Writes the record of group g; returns its D shape in m and n.
     template <typename Record>
-    __device__ void packRecord(
-        const Record& templ, const PackArgs& args, Record* records, int g, int64_t& m, int64_t& n)
+    __device__ void packRecord(const Record& templ, const PackArgs& args, Record* records, int g)
     {
-        int64_t aRows, aCols, ldA, bRows, bCols, ldB, cRows, cCols, ldC, ldD;
+        int64_t aRows, aCols, ldA, bRows, bCols, ldB, cRows, cCols, ldC, m, n, ldD;
         groupShape(args.a, g, aRows, aCols, ldA);
         groupShape(args.b, g, bRows, bCols, ldB);
         groupShape(args.c, g, cRows, cCols, ldC);
@@ -731,10 +731,8 @@ namespace
     __global__ void packGroupedRecords(Record templ, PackArgs args, Record* records)
     {
         int g = blockIdx.x * blockDim.x + threadIdx.x;
-        if(g >= args.groupCount)
-            return;
-        int64_t m, n;
-        packRecord(templ, args, records, g, m, n);
+        if(g < args.groupCount)
+            packRecord(templ, args, records, g);
     }
 
     struct TileTableArgs
@@ -745,7 +743,10 @@ namespace
         uint32_t  mt1;
     };
 
-    // One workgroup: the records, then the tile table of up to kTileTableMaxGroups groups.
+    // The records and the tile table of up to kTileTableMaxGroups groups. Every workgroup
+    // scans the tile counts of all groups itself, so the workgroups need no grid sync and
+    // each writes its share of the records (whole waves of 64 groups, so the branch does
+    // not diverge) and of the table.
     template <typename Record>
     __global__ __launch_bounds__(kTileTableThreads) void
         packGroupedRecordsTable(Record templ, PackArgs args, Record* records, TileTableArgs t)
@@ -759,13 +760,15 @@ namespace
         const int lane   = tid % 64;
         const int wave   = tid / 64;
         const int groups = args.groupCount;
+        const int first  = blockIdx.x * kTileTableThreads + tid;
+        const int stride = gridDim.x * kTileTableThreads;
 
-        // Records one group per thread (strided, so up to kTileTableThreads groups pack in
-        // parallel), each group's tile count in ends.
         for(int g = tid; g < groups; g += kTileTableThreads)
         {
-            int64_t m, n;
-            packRecord(templ, args, records, g, m, n);
+            int64_t m, n, ld;
+            groupShape(args.d, g, m, n, ld);
+            if(g / 64 % gridDim.x == blockIdx.x)
+                packRecord(templ, args, records, g);
             ends[g] = static_cast<uint32_t>((m + t.mt0 - 1) / t.mt0 * ((n + t.mt1 - 1) / t.mt1));
         }
         __syncthreads();
@@ -815,36 +818,53 @@ namespace
         __syncthreads();
 
         const uint32_t total = ends[groups - 1] < t.capacity ? ends[groups - 1] : t.capacity;
-        if(tid == 0)
+        if(first == 0)
             t.table[0] = total;
-        // Each thread fills a contiguous range of tiles: one search for the group of its
-        // first tile, then forward through the groups.
-        const uint32_t perThread = (total + kTileTableThreads - 1) / kTileTableThreads;
-        const uint32_t first     = tid * perThread;
-        const uint32_t last      = first + perThread < total ? first + perThread : total;
-        if(first >= last)
-            return;
-        int lo = 0, hi = groups - 1;
-        while(lo < hi)
+        uint2* entries = reinterpret_cast<uint2*>(t.table + kTileTableHeaderU32s);
+        for(uint32_t tile = first; tile < total; tile += stride)
         {
-            const int mid = (lo + hi) / 2;
-            if(ends[mid] > first)
-                hi = mid;
-            else
-                lo = mid + 1;
-        }
-        uint2*   entries = reinterpret_cast<uint2*>(t.table + kTileTableHeaderU32s);
-        uint32_t start   = lo ? ends[lo - 1] : 0;
-        uint32_t end     = ends[lo];
-        for(uint32_t tile = first; tile < last; tile++)
-        {
-            while(tile >= end)
+            int lo = 0, hi = groups - 1;
+            while(lo < hi)
             {
-                start = end;
-                end   = ends[++lo];
+                const int mid = (lo + hi) / 2;
+                if(ends[mid] > tile)
+                    hi = mid;
+                else
+                    lo = mid + 1;
             }
-            entries[tile] = make_uint2(static_cast<uint32_t>(lo), tile - start);
+            entries[tile] = make_uint2(static_cast<uint32_t>(lo), tile - (lo ? ends[lo - 1] : 0));
         }
+    }
+
+    // The record pack, or with a table the kernel that also writes the table.
+    template <typename Record>
+    hipError_t launchPack(const Record&        templ,
+                          const PackArgs&      args,
+                          void*                workspace,
+                          const TileTableArgs* table,
+                          hipStream_t          stream)
+    {
+        Record* records = static_cast<Record*>(workspace);
+        if(table)
+            return rocblaslt_launch_kernel(&packGroupedRecordsTable<Record>,
+                                           dim3(kTileTableBlocks),
+                                           dim3(kTileTableThreads),
+                                           0,
+                                           stream,
+                                           templ,
+                                           args,
+                                           records,
+                                           *table);
+        const unsigned block = 256;
+        const unsigned grid  = (static_cast<unsigned>(args.groupCount) + block - 1) / block;
+        return rocblaslt_launch_kernel(&packGroupedRecords<Record>,
+                                       dim3(grid),
+                                       dim3(block),
+                                       0,
+                                       stream,
+                                       templ,
+                                       args,
+                                       records);
     }
 
     // MX record with the fields from alpha on taken from the standard record.
@@ -1199,52 +1219,16 @@ rocblaslt_status rocblaslt_grouped_matmul(rocblaslt_handle             handle,
 
         // The launch's own status: hipGetLastError would also return an error the
         // caller left pending, and fail a matmul that ran.
-        unsigned         block = 256;
-        unsigned         grid  = (static_cast<unsigned>(groups) + block - 1) / block;
-        const TileTable& tt    = launch->table;
-        TileTableArgs    targs{reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(workspace) + recBytes),
-                            tt.capacity,
-                            tt.mt0,
-                            tt.mt1};
-        hipError_t packed;
-        if(tt.use && mx)
-            packed = rocblaslt_launch_kernel(&packGroupedRecordsTable<GroupedRecordMX>,
-                                             dim3(1),
-                                             dim3(kTileTableThreads),
-                                             0,
-                                             stream,
-                                             mxTemplate(launch->templ),
-                                             args,
-                                             static_cast<GroupedRecordMX*>(workspace),
-                                             targs);
-        else if(tt.use)
-            packed = rocblaslt_launch_kernel(&packGroupedRecordsTable<GroupedRecord>,
-                                             dim3(1),
-                                             dim3(kTileTableThreads),
-                                             0,
-                                             stream,
-                                             launch->templ,
-                                             args,
-                                             static_cast<GroupedRecord*>(workspace),
-                                             targs);
-        else if(mx)
-            packed = rocblaslt_launch_kernel(&packGroupedRecords<GroupedRecordMX>,
-                                             dim3(grid),
-                                             dim3(block),
-                                             0,
-                                             stream,
-                                             mxTemplate(launch->templ),
-                                             args,
-                                             static_cast<GroupedRecordMX*>(workspace));
-        else
-            packed = rocblaslt_launch_kernel(&packGroupedRecords<GroupedRecord>,
-                                             dim3(grid),
-                                             dim3(block),
-                                             0,
-                                             stream,
-                                             launch->templ,
-                                             args,
-                                             static_cast<GroupedRecord*>(workspace));
+        const TileTable&    tt = launch->table;
+        const TileTableArgs targs{
+            reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(workspace) + recBytes),
+            tt.capacity,
+            tt.mt0,
+            tt.mt1};
+        const TileTableArgs* tableArgs = tt.use ? &targs : nullptr;
+        const hipError_t     packed
+            = mx ? launchPack(mxTemplate(launch->templ), args, workspace, tableArgs, stream)
+                 : launchPack(launch->templ, args, workspace, tableArgs, stream);
         if(packed != hipSuccess)
         {
             log_error(__func__, "failed to launch the grouped record pack kernel");
