@@ -385,7 +385,8 @@ typedef enum rocblaslt_matrix_layout_attribute_
     ROCBLASLT_GROUPED_MATRIX_LAYOUT_LD_ARRAY                     = 11,
     ROCBLASLT_GROUPED_MATRIX_LAYOUT_ROWS_COLS_ARRAY_INTEGER_WIDTH = 12,
     ROCBLASLT_GROUPED_MATRIX_LAYOUT_LD_ARRAY_INTEGER_WIDTH       = 13,
-    ROCBLASLT_MATRIX_LAYOUT_MAX                                  = 14
+    ROCBLASLT_MATRIX_LAYOUT_MAX                                  = 14,
+    ROCBLASLT_GROUPED_MATRIX_LAYOUT_BATCH_COUNT_ARRAY_EXT        = 100
 } rocblaslt_matrix_layout_attribute;
 
 typedef enum
@@ -468,6 +469,7 @@ typedef enum rocblaslt_matmul_preference_attributes_
     ROCBLASLT_MATMUL_PREF_GROUPED_DESC_D_MAX_COLS_EXT       = 101,
     ROCBLASLT_MATMUL_PREF_GROUPED_DESC_D_MAX_TOTAL_ROWS_EXT = 102,
     ROCBLASLT_MATMUL_PREF_GROUPED_DESC_D_MAX_TOTAL_COLS_EXT = 103,
+    ROCBLASLT_MATMUL_PREF_GROUPED_MAX_TOTAL_BATCH_EXT       = 104,
     ROCBLASLT_MATMUL_PREF_MAX
 } rocblaslt_matmul_preference_attributes;
 

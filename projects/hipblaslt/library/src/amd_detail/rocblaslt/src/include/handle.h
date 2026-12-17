@@ -391,18 +391,22 @@ struct _rocblaslt_matrix_layout
     const void* ld_array            = nullptr;
     int32_t     rows_cols_int_width = HIPBLASLT_INTEGER_WIDTH_32;
     int32_t     ld_int_width        = HIPBLASLT_INTEGER_WIDTH_32;
+    // Batches in each group, or null for batch_count in every group; its integers have
+    // rows_cols_int_width.
+    const void* batch_count_array = nullptr;
 };
 
 // Grouped GEMM size hints from the HIPBLASLT_MATMUL_PREF_GROUPED_* attributes. 0 means not set.
 struct rocblaslt_grouped_hints
 {
-    int64_t avg_rows       = 0;
-    int64_t avg_cols       = 0;
-    int64_t avg_k          = 0;
-    int64_t max_rows       = 0;
-    int64_t max_cols       = 0;
-    int64_t max_total_rows = 0;
-    int64_t max_total_cols = 0;
+    int64_t avg_rows        = 0;
+    int64_t avg_cols        = 0;
+    int64_t avg_k           = 0;
+    int64_t max_rows        = 0;
+    int64_t max_cols        = 0;
+    int64_t max_total_rows  = 0;
+    int64_t max_total_cols  = 0;
+    int64_t max_total_batch = 0;
 };
 
 /********************************************************************************

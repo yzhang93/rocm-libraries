@@ -22,8 +22,15 @@ inline std::string groupedCApiUnsupportedReason(const Arguments& arg)
 {
     if(arg.grouped_gemm <= 0)
         return "needs --grouped_gemm";
-    if(arg.batch_count > 1)
-        return "supports one batch per group";
+    // One batch stride per matrix serves every group.
+    for(int i = 1; arg.batch_count > 1 && i < arg.grouped_gemm; i++)
+        if(arg.M[i] != arg.M[0] || arg.N[i] != arg.N[0] || arg.K[i] != arg.K[0]
+           || arg.lda[i] != arg.lda[0] || arg.ldb[i] != arg.ldb[0] || arg.ldc[i] != arg.ldc[0]
+           || arg.ldd[i] != arg.ldd[0] || arg.stride_a[i] != arg.stride_a[0]
+           || arg.stride_b[i] != arg.stride_b[0] || arg.stride_c[i] != arg.stride_c[0]
+           || arg.stride_d[i] != arg.stride_d[0])
+            return "with --batch_count above 1, needs the same sizes, leading dimensions and "
+                   "strides in every group";
     if(arg.use_user_args)
         return "does not take user arguments";
     if(arg.algo_method != 0)
@@ -54,7 +61,8 @@ class GroupedCApiProblem
 {
 public:
     // a, b, c and d, and scaleA and scaleB with MX, are [block][group] device addresses.
-    // Check status() before use.
+    // With more than one batch, every group has batchCount batches, strideA to strideD
+    // apart, which must be the same in every group. Check status() before use.
     GroupedCApiProblem(hipblasLtHandle_t                      handle,
                        const Arguments&                       arg,
                        hipblasOperation_t                     transA,
@@ -72,6 +80,11 @@ public:
                        const std::vector<std::vector<void*>>& d,
                        const std::vector<std::vector<void*>>& scaleA,
                        const std::vector<std::vector<void*>>& scaleB,
+                       int32_t                                batchCount,
+                       const std::vector<int64_t>&            strideA,
+                       const std::vector<int64_t>&            strideB,
+                       const std::vector<int64_t>&            strideC,
+                       const std::vector<int64_t>&            strideD,
                        size_t                                 maxWorkspaceBytes)
         : handle_(handle)
     {
@@ -80,6 +93,11 @@ public:
            || !makeLayout(layB_, arg.b_type, nB ? K : N, nB ? N : K, ldb)
            || !makeLayout(layC_, arg.c_type, M, N, ldc)
            || !makeLayout(layD_, arg.d_type, M, N, ldd))
+            return;
+        if(batchCount > 1
+           && !(setBatches(layA_, batchCount, strideA) && setBatches(layB_, batchCount, strideB)
+                && setBatches(layC_, batchCount, strideC)
+                && setBatches(layD_, batchCount, strideD)))
             return;
 
         for(size_t blk = 0; blk < a.size(); blk++)
@@ -278,6 +296,20 @@ private:
                    desc, HIPBLASLT_MATMUL_DESC_A_SCALE_POINTER, &arrayA, sizeof(arrayA)))
                && ok(hipblasLtMatmulDescSetAttribute(
                    desc, HIPBLASLT_MATMUL_DESC_B_SCALE_POINTER, &arrayB, sizeof(arrayB)));
+    }
+
+    bool setBatches(hipblasLtMatrixLayout_t     layout,
+                    int32_t                     count,
+                    const std::vector<int64_t>& stride)
+    {
+        if(!uniform(stride))
+            return ok(HIPBLAS_STATUS_INVALID_VALUE);
+        return ok(hipblasLtMatrixLayoutSetAttribute(
+                   layout, HIPBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &count, sizeof(count)))
+               && ok(hipblasLtMatrixLayoutSetAttribute(layout,
+                                                       HIPBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET,
+                                                       &stride[0],
+                                                       sizeof(int64_t)));
     }
 
     // A dimension shared by every group uses the scalar layout attribute, which lets the

@@ -6,6 +6,7 @@ Full documentation for hipBLASLt is available at [rocm.docs.amd.com/projects/hip
 
 ### Added
 
+* Batches within each group for grouped `hipblasLtMatmul` (layouts from `hipblasLtGroupedMatrixLayoutCreate`). On a grouped layout, `HIPBLASLT_MATRIX_LAYOUT_BATCH_COUNT` is the number of batches in every group and `HIPBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET` the stride between them, and the new `HIPBLASLT_GROUPED_MATRIX_LAYOUT_BATCH_COUNT_ARRAY_EXT` gives each group its own batch count from a device array, with the new `HIPBLASLT_MATMUL_PREF_GROUPED_MAX_TOTAL_BATCH_EXT` heuristic hint bounding their sum. A, B, C and D must have the same batch counts. These calls pack records before the GEMM rather than running in a single launch, and MX scaling still takes one batch per group. `hipblaslt-bench --api_method grouped_gemm_c` accepts `--batch_count` when every group has the same sizes and strides.
 * `hipblaslt-bench --partitions N --split_dim M|N|B`, which runs `testing_matmul` through the
   experimental `PartitionedGemm` (see Experimental) with the same data, reference and verification,
   and `samples/31_hipblaslt_gemm_partitioned_ext`.

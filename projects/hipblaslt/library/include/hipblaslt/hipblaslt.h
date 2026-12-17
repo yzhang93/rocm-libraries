@@ -215,8 +215,8 @@ typedef enum {
  */
 
 typedef enum {
-  HIPBLASLT_MATRIX_LAYOUT_BATCH_COUNT = 0,         /**<Number of batches of this matrix. Default value is 1. Data type: ``int32_t``. */
-  HIPBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET = 1, /**<Stride (in elements) to the next matrix for the strided batch operation. With a batch count above 1, a stride of 2^32 elements or more is refused; see ``hipblasLtMatrixLayoutAttribute_t``. Default value is 0. Data type: ``int64_t``. */
+  HIPBLASLT_MATRIX_LAYOUT_BATCH_COUNT = 0,         /**<Number of batches of this matrix. On a grouped layout (``HIPBLASLT_BATCH_MODE_GROUPED``), the number of batches in every group, used when ``HIPBLASLT_GROUPED_MATRIX_LAYOUT_BATCH_COUNT_ARRAY_EXT`` is NULL; it must be at least 1, A, B, C and D must have the same, and with MX scaling it must be 1. Default value is 1. Data type: ``int32_t``. */
+  HIPBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET = 1, /**<Stride (in elements) to the next matrix for the strided batch operation. With a batch count above 1, a stride of 2^32 elements or more is refused; see ``hipblasLtMatrixLayoutAttribute_t``. On a grouped layout, the stride between consecutive batches within every group; when a group may have more than one batch, a negative stride or one of 2^32 elements or more returns ``HIPBLAS_STATUS_INVALID_VALUE``. Default value is 0. Data type: ``int64_t``. */
   /** Data type. See ``hipDataType``.
    *
    * ``uint32_t``
@@ -327,7 +327,21 @@ typedef enum {
    *
    * ``int32_t``, default: ``HIPBLASLT_INTEGER_WIDTH_32``.
    */
-  HIPBLASLT_GROUPED_MATRIX_LAYOUT_LD_ARRAY_INTEGER_WIDTH = 13
+  HIPBLASLT_GROUPED_MATRIX_LAYOUT_LD_ARRAY_INTEGER_WIDTH = 13,
+
+  /** Grouped layouts only: device array of ``groupCount`` batch counts, or NULL (the
+   * default) to use ``HIPBLASLT_MATRIX_LAYOUT_BATCH_COUNT`` for every group. A, B, C and D
+   * must have the same array. Its integers have the width set by
+   * ``HIPBLASLT_GROUPED_MATRIX_LAYOUT_ROWS_COLS_ARRAY_INTEGER_WIDTH`` on D. A group with a
+   * batch count of 0 has no output; ``hipblasLtMatmul`` skips a group whose batch count is
+   * negative or 2^32 or more and leaves its D unwritten. With an array,
+   * ``hipblasLtMatmulAlgoGetHeuristic`` needs the
+   * ``HIPBLASLT_MATMUL_PREF_GROUPED_MAX_TOTAL_BATCH_EXT`` hint. Not supported with MX
+   * scaling.
+   *
+   * ``void*``
+   */
+  HIPBLASLT_GROUPED_MATRIX_LAYOUT_BATCH_COUNT_ARRAY_EXT = 100
 } hipblasLtMatrixLayoutAttribute_t;
 
 /*! \ingroup types_module
@@ -460,6 +474,7 @@ typedef enum {
   HIPBLASLT_MATMUL_PREF_GROUPED_DESC_D_MAX_COLS_EXT = 101,       /**<Grouped GEMM only. Upper bound on the columns of D in any group. Data type: ``int64_t``. */
   HIPBLASLT_MATMUL_PREF_GROUPED_DESC_D_MAX_TOTAL_ROWS_EXT = 102, /**<Grouped GEMM only. Upper bound on the sum of the rows of D over all groups. Data type: ``int64_t``. */
   HIPBLASLT_MATMUL_PREF_GROUPED_DESC_D_MAX_TOTAL_COLS_EXT = 103, /**<Grouped GEMM only. Upper bound on the sum of the columns of D over all groups. Data type: ``int64_t``. */
+  HIPBLASLT_MATMUL_PREF_GROUPED_MAX_TOTAL_BATCH_EXT = 104,       /**<Grouped GEMM only. Upper bound on the sum of the batch counts over all groups, needed with ``HIPBLASLT_GROUPED_MATRIX_LAYOUT_BATCH_COUNT_ARRAY_EXT``. Data type: ``int64_t``. */
   HIPBLASLT_MATMUL_PREF_MAX
 } hipblasLtMatmulPreferenceAttributes_t;
 

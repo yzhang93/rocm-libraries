@@ -6648,6 +6648,11 @@ void testing_matmul_with_bias(const Arguments& arg,
                                                             dd,
                                                             sa,
                                                             sb,
+                                                            arg.batch_count,
+                                                            stride_da,
+                                                            stride_db,
+                                                            stride_c,
+                                                            stride_d,
                                                             max_workspace_size);
             EXPECT_HIPBLAS_STATUS(groupedC->status(), HIPBLAS_STATUS_SUCCESS);
             EXPECT_HIPBLAS_STATUS(groupedC->heuristic(requestAlgoCount, heuristicResult),

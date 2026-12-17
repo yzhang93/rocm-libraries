@@ -178,21 +178,24 @@ namespace
         return l->batch_mode == HIPBLASLT_BATCH_MODE_GROUPED;
     }
 
-    // Host problem shapes: group 0 is rows0 x cols0, every other group rows x cols, except
-    // that with used > 0 the groups from used on are rows x 0 and have no tiles.
+    // Host problem shapes: group 0 is batch0 batches of rows0 x cols0, every other group batch
+    // batches of rows x cols, except that with used > 0 the groups from used on are rows x 0
+    // and have no tiles.
     struct Placeholders
     {
-        int64_t rows0 = 0;
-        int64_t cols0 = 0;
-        int64_t rows  = 0;
-        int64_t cols  = 0;
-        int64_t k     = 0;
-        int64_t used  = 0;
+        int64_t rows0  = 0;
+        int64_t cols0  = 0;
+        int64_t rows   = 0;
+        int64_t cols   = 0;
+        int64_t k      = 0;
+        int64_t used   = 0;
+        int64_t batch0 = 1;
+        int64_t batch  = 1;
 
         bool operator==(const Placeholders& o) const
         {
             return rows0 == o.rows0 && cols0 == o.cols0 && rows == o.rows && cols == o.cols
-                   && k == o.k && used == o.used;
+                   && k == o.k && used == o.used && batch0 == o.batch0 && batch == o.batch;
         }
     };
 
@@ -205,6 +208,12 @@ namespace
     int64_t uniformK(rocblaslt_matmul_desc desc, rocblaslt_matrix_layout matA)
     {
         return static_cast<int64_t>(desc->op_A == HIPBLAS_OP_N ? matA->n : matA->m);
+    }
+
+    // Whether a group can have more than one batch. A, B and C have D's batch counts.
+    bool batched(rocblaslt_matrix_layout matD)
+    {
+        return matD->batch_count_array != nullptr || matD->batch_count > 1;
     }
 
     rocblaslt_status validateGrouped(rocblaslt_matmul_desc   desc,
@@ -225,8 +234,29 @@ namespace
             log_error(__func__, "grouped layouts have different group counts");
             return rocblaslt_status_invalid_value;
         }
+        for(auto l : {matA, matB, matC})
+        {
+            if(l->batch_count_array != matD->batch_count_array
+               || (!matD->batch_count_array && l->batch_count != matD->batch_count))
+            {
+                log_error(__func__, "grouped layouts have different batch counts");
+                return rocblaslt_status_invalid_value;
+            }
+        }
+        if(!matD->batch_count_array && matD->batch_count < 1)
+        {
+            log_error(__func__, "grouped batch count must be at least 1", matD->batch_count);
+            return rocblaslt_status_invalid_value;
+        }
         for(auto l : {matA, matB, matC, matD})
         {
+            if(batched(matD) && (l->batch_stride < 0 || l->batch_stride > kMaxRecordDim))
+            {
+                log_error(__func__,
+                          "grouped batch strides must be at least 0 and less than 2^32",
+                          l->batch_stride);
+                return rocblaslt_status_invalid_size;
+            }
             if(l->order != HIPBLASLT_ORDER_COL)
             {
                 log_error(__func__, "grouped layouts must be column major");
@@ -272,6 +302,11 @@ namespace
                       "grouped GEMM supports only the MX block scale modes (VEC16 and VEC32 "
                       "with UE8M0, UE4M3, or UE5M3 scales, and BLK32_UE8M0_32_8_EXT), the "
                       "same on A and B");
+            return rocblaslt_status_invalid_value;
+        }
+        if(mx && batched(matD))
+        {
+            log_error(__func__, "MX grouped GEMM supports one batch per group");
             return rocblaslt_status_invalid_value;
         }
         if(desc->epilogue != ROCBLASLT_EPILOGUE_DEFAULT || desc->bias || desc->e
@@ -388,6 +423,26 @@ namespace
                 out.used             = used;
             }
         }
+        if(matD->batch_count_array == nullptr)
+        {
+            out.batch0 = out.batch = matD->batch_count;
+            return rocblaslt_status_success;
+        }
+        // A batch has at most the tiles of Mmax x Nmax, so one group of that shape with
+        // every batch bounds the total.
+        const int64_t totalBatch = h.max_total_batch;
+        if(totalBatch <= 0 || totalBatch > std::numeric_limits<int32_t>::max())
+        {
+            log_error(__func__,
+                      "grouped batch count arrays need a GROUPED_MAX_TOTAL_BATCH_EXT hint below "
+                      "2^31",
+                      totalBatch);
+            return rocblaslt_status_invalid_value;
+        }
+        out.rows0 = out.rows = maxRows;
+        out.cols0 = out.cols = maxCols;
+        out.batch0           = totalBatch;
+        out.used             = 1;
         return rocblaslt_status_success;
     }
 
@@ -419,6 +474,10 @@ namespace
                                 h.max_cols,
                                 h.max_total_cols);
         p.k = placeholderK(desc, matA, h);
+        if(matD->batch_count_array)
+            p.batch0 = p.batch = std::max<int64_t>((h.max_total_batch + groups - 1) / groups, 1);
+        else
+            p.batch0 = p.batch = matD->batch_count;
         return p;
     }
 
@@ -458,27 +517,36 @@ namespace
         std::vector<const void*> c(groups, reinterpret_cast<const void*>(0x3000));
         std::vector<void*>       d(groups, reinterpret_cast<void*>(0x4000));
 
-        auto setLayout = [](_rocblaslt_matrix_layout& l, hipDataType type, int64_t rows, int64_t cols) {
-            l.type = type;
-            l.m    = rows;
-            l.n    = cols;
-            l.ld   = rows;
+        // With more than one batch, the real batch strides, which validateGrouped checked: the
+        // placeholder sizes can exceed them. With one, the stride is unused.
+        int64_t batch     = 1;
+        auto    setLayout = [&batch](_rocblaslt_matrix_layout&       l,
+                                  const _rocblaslt_matrix_layout& real,
+                                  int64_t                         rows,
+                                  int64_t                         cols) {
+            l.type         = real.type;
+            l.m            = rows;
+            l.n            = cols;
+            l.ld           = rows;
+            l.batch_count  = static_cast<int32_t>(batch);
+            l.batch_stride = batch > 1 ? real.batch_stride : 0;
         };
         for(int g = 0; g < groups; g++)
         {
             int64_t m = g == 0 ? p.rows0 : p.rows;
             int64_t n = g == 0 ? p.cols0 : (p.used == 0 || g < p.used) ? p.cols : 0;
-            auto*   l = &layouts[4 * static_cast<size_t>(g)];
+            batch     = g == 0 ? p.batch0 : p.batch;
+            auto* l   = &layouts[4 * static_cast<size_t>(g)];
             if(desc->op_A == HIPBLAS_OP_N)
-                setLayout(l[0], matA->type, m, p.k);
+                setLayout(l[0], *matA, m, p.k);
             else
-                setLayout(l[0], matA->type, p.k, m);
+                setLayout(l[0], *matA, p.k, m);
             if(desc->op_B == HIPBLAS_OP_N)
-                setLayout(l[1], matB->type, p.k, n);
+                setLayout(l[1], *matB, p.k, n);
             else
-                setLayout(l[1], matB->type, n, p.k);
-            setLayout(l[2], matC->type, m, n);
-            setLayout(l[3], matD->type, m, n);
+                setLayout(l[1], *matB, n, p.k);
+            setLayout(l[2], *matC, m, n);
+            setLayout(l[3], *matD, m, n);
             la[g] = &l[0];
             lb[g] = &l[1];
             lc[g] = &l[2];
@@ -508,8 +576,9 @@ namespace
 
     // The group shapes are never checked on the host, so an algo must also accept the
     // smallest ones the layouts allow: 1 in each dimension set by a device array, or one
-    // scale block in K for MX. Kernels that assume a minimum size or a size multiple reject these; a group
-    // below a kernel's minimum M or N makes it read before the group's A or B.
+    // scale block in K for MX, and one batch with a batch count array. Kernels that assume a
+    // minimum size or a size multiple reject these; a group below a kernel's minimum M or N
+    // makes it read before the group's A or B.
     rocblaslt_status buildSmallestData(rocblaslt_handle               handle,
                                        rocblaslt_matmul_desc          desc,
                                        rocblaslt_matrix_layout        matA,
@@ -525,6 +594,7 @@ namespace
         p.rows0 = p.rows = matD->rows_array == nullptr ? maxRows : 1;
         p.cols0 = p.cols = matD->cols_array == nullptr ? maxCols : 1;
         p.k = kIsUniform(desc, matA) ? placeholderK(desc, matA, h) : isMX(desc) ? mxBlock(desc) : 1;
+        p.batch0 = p.batch = matD->batch_count_array ? 1 : matD->batch_count;
         size_t gemmCount = 0;
         return buildGroupedData(handle, desc, matA, matB, matC, matD, p, gemmData, gemmCount);
     }
@@ -553,6 +623,7 @@ namespace
         int64_t     ld0;
         int32_t     rowsColsWidth;
         int32_t     ldWidth;
+        int64_t     batchStride;
     };
 
     GroupedDims groupedDims(rocblaslt_matrix_layout l)
@@ -564,7 +635,8 @@ namespace
                 static_cast<int64_t>(l->n),
                 l->ld,
                 l->rows_cols_int_width,
-                l->ld_int_width};
+                l->ld_int_width,
+                l->batch_stride};
     }
 
     struct PackArgs
@@ -591,6 +663,12 @@ namespace
         int32_t            mxBlock;
         int32_t            mxKBlockMultiple;
         int32_t            mxFreeMultiple;
+        // Batches of each group: batchArray[g], or batchCount without an array. When a group
+        // can have more than one, each matrix's batches are its batchStride apart.
+        const void* batchArray;
+        int64_t     batchCount;
+        int32_t     batchWidth;
+        bool        batched;
     };
 
     // Element g of a user array, which need not be aligned to its elements: the native
@@ -639,10 +717,17 @@ namespace
         return v >= 0 && v <= kMaxRecordDim;
     }
 
-    // Unsigned, because two values below 2^32 can multiply past INT64_MAX and the columns of
-    // A, B and C are not checked. The record keeps the low 32 bits.
-    __device__ uint32_t batchStride(int64_t ld, int64_t cols)
+    // The layout's stride when a group can have more than one batch, which the host checked
+    // against 2^32. Otherwise the stride is unused, and the packed size fills it: unsigned,
+    // because two values below 2^32 can multiply past INT64_MAX and the columns of A, B and
+    // C are not checked. The record keeps the low 32 bits.
+    __device__ uint32_t batchStride(const PackArgs&    args,
+                                    const GroupedDims& l,
+                                    int64_t            ld,
+                                    int64_t            cols)
     {
+        if(args.batched)
+            return static_cast<uint32_t>(l.batchStride);
         return static_cast<uint32_t>(static_cast<uint64_t>(ld) * static_cast<uint64_t>(cols));
     }
 
@@ -669,15 +754,18 @@ namespace
         groupShape(args.b, g, bRows, bCols, ldB);
         groupShape(args.c, g, cRows, cCols, ldC);
         groupShape(args.d, g, m, n, ldD);
-        int64_t k = args.transA ? aRows : aCols;
-        // The host cannot check per-group values. A group with a size or leading dimension
-        // that the record cannot hold gets the record of a 0 x 0 group with K = 0, so it has
-        // no tiles and its D is not written. None of its values reach the strides below.
+        int64_t k     = args.transA ? aRows : aCols;
+        int64_t batch = loadDim(args.batchArray, args.batchWidth, args.batchCount, g);
+        // The host cannot check per-group values. A group with a size, leading dimension or
+        // batch count that the record cannot hold gets the record of a 0 x 0 group with K = 0,
+        // so it has no tiles and its D is not written. None of its values reach the strides
+        // below.
         if(!fitsRecord(m) || !fitsRecord(n) || !fitsRecord(k) || !fitsRecord(ldA)
-           || !fitsRecord(ldB) || !fitsRecord(ldC) || !fitsRecord(ldD))
+           || !fitsRecord(ldB) || !fitsRecord(ldC) || !fitsRecord(ldD) || !fitsRecord(batch))
         {
             m = n = k = aCols = bCols = cCols = 0;
             ldA = ldB = ldC = ldD = 1;
+            batch                 = 1;
         }
 
         float alpha = loadScalar(args.alphaMode, args.alphaValue, args.alphaPtr, g);
@@ -689,20 +777,20 @@ namespace
         Record r = templ;
         r.m      = static_cast<uint32_t>(m);
         r.n             = static_cast<uint32_t>(n);
-        r.batch         = 1;
+        r.batch         = static_cast<uint32_t>(batch);
         r.k             = static_cast<uint32_t>(k);
         r.a             = loadElement<void*>(args.aPtrs, g);
         r.b             = loadElement<void*>(args.bPtrs, g);
         r.c             = loadElement<void*>(args.cPtrs, g);
         r.d             = loadElement<void*>(args.dPtrs, g);
         r.strideD1      = static_cast<uint32_t>(ldD);
-        r.strideD2      = batchStride(ldD, n);
+        r.strideD2      = batchStride(args, args.d, ldD, n);
         r.strideC1      = static_cast<uint32_t>(ldC);
-        r.strideC2      = batchStride(ldC, cCols);
+        r.strideC2      = batchStride(args, args.c, ldC, cCols);
         r.strideA1      = static_cast<uint32_t>(ldA);
-        r.strideA2      = batchStride(ldA, aCols);
+        r.strideA2      = batchStride(args, args.a, ldA, aCols);
         r.strideB1      = static_cast<uint32_t>(ldB);
-        r.strideB2      = batchStride(ldB, bCols);
+        r.strideB2      = batchStride(args, args.b, ldB, bCols);
         memset(r.alpha, 0, sizeof(r.alpha));
         memset(r.beta, 0, sizeof(r.beta));
         memcpy(r.alpha, &alpha, sizeof(alpha));
@@ -848,6 +936,9 @@ namespace
         // False if a value cannot be encoded; the caller then packs records.
         bool build(const PackArgs& args, const GroupedRecord& templ, bool mx, Block& out)
         {
+            // The kernel runs one batch of each gemm from the block.
+            if(args.batched)
+                return false;
             uint64_t    s[kSlotsMX] = {};
             const auto& a           = args.a;
             const auto& b           = args.b;
@@ -1206,6 +1297,10 @@ rocblaslt_status rocblaslt_grouped_matmul(rocblaslt_handle             handle,
         args.groupCount = groups;
         args.transA     = desc->op_A != HIPBLAS_OP_N;
         args.transB     = desc->op_B != HIPBLAS_OP_N;
+        args.batchArray = matD->batch_count_array;
+        args.batchCount = matD->batch_count;
+        args.batchWidth = matD->rows_cols_int_width;
+        args.batched    = batched(matD);
         if(mx)
         {
             const bool padFree    = mxScaleTensorPadsFreeDim();

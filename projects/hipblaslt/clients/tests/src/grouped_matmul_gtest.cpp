@@ -1238,6 +1238,251 @@ namespace
         }
 
         void checkSkipsOutOfRangeSizes(int32_t width);
+
+        // FP16 TN groups with batches: group g has batches[g] batches, or with uniform every
+        // group batches[0] through BATCH_COUNT; otherwise the counts come from a device array.
+        // Each matrix's batches are one stride apart in every group, more than its largest
+        // group's size, so they are not packed. The reruns write new counts into the array.
+        struct BatchCase
+        {
+            std::vector<GroupShape>           groups;
+            std::vector<int64_t>              batches;
+            bool                              uniform = false;
+            int32_t                           width   = HIPBLASLT_INTEGER_WIDTH_32;
+            std::vector<std::vector<int64_t>> reruns;
+        };
+
+        void runBatched(const BatchCase& tc)
+        {
+            const hipDataType    type   = HIP_R_16F;
+            const int            groups = int(tc.groups.size());
+            std::mt19937         rng(2345 + groups);
+            std::vector<int64_t> m, n, k;
+            for(auto& s : tc.groups)
+            {
+                m.push_back(s.m);
+                n.push_back(s.n);
+                k.push_back(s.k);
+            }
+            // A count that is negative or 2^32 or more skips the group.
+            auto batchOf = [&](const std::vector<int64_t>& counts, int g) {
+                int64_t b = tc.uniform ? counts[0] : counts[size_t(g)];
+                return b < 0 || b >= (int64_t(1) << 32) ? int64_t(0) : b;
+            };
+            std::vector<std::vector<int64_t>> runs{tc.batches};
+            runs.insert(runs.end(), tc.reruns.begin(), tc.reruns.end());
+            std::vector<int64_t> capB(groups, 1);
+            int64_t              totalBatch = 1;
+            for(const auto& counts : runs)
+            {
+                int64_t sum = 0;
+                for(int g = 0; g < groups; g++)
+                {
+                    capB[g] = std::max(capB[g], batchOf(counts, g));
+                    sum += batchOf(counts, g);
+                }
+                totalBatch = std::max(totalBatch, sum);
+            }
+
+            struct Operand
+            {
+                std::vector<int64_t>  rows, cols, ld;
+                int64_t               stride = 0;
+                std::vector<size_t>   offset;
+                std::vector<uint16_t> host;
+                void*                 dev  = nullptr;
+                void*                 ptrs = nullptr;
+            };
+            std::uniform_int_distribution<int> dist(-1, 1);
+
+            auto init = [&](Operand&                    x,
+                            const std::vector<int64_t>& rows,
+                            const std::vector<int64_t>& cols,
+                            bool                        fill) {
+                x.rows = rows;
+                x.cols = cols;
+                x.ld   = rows;
+                for(int g = 0; g < groups; g++)
+                {
+                    x.ld[g]  = std::max<int64_t>(rows[g], 1);
+                    x.stride = std::max(x.stride, x.ld[g] * cols[g]);
+                }
+                x.stride += 8;
+                size_t total = 0;
+                x.offset.resize(groups);
+                for(int g = 0; g < groups; g++)
+                {
+                    x.offset[g] = total;
+                    total += size_t(capB[g] * x.stride);
+                }
+                x.host.assign(std::max<size_t>(total, 1), kUnwritten);
+                if(fill)
+                    for(auto& v : x.host)
+                        v = fromFloat(type, float(dist(rng)));
+                x.dev = keep(upload(x.host));
+                std::vector<void*> p(groups);
+                for(int g = 0; g < groups; g++)
+                    p[g] = static_cast<uint16_t*>(x.dev) + x.offset[g];
+                x.ptrs = keep(upload(p));
+            };
+            Operand A, B, C, D;
+            init(A, k, m, true);
+            init(B, k, n, true);
+            init(C, m, n, true);
+            init(D, m, n, false);
+
+            void* const batchArray = tc.uniform ? nullptr : keep(uploadDims(tc.batches, tc.width));
+            auto        layout     = [&](const Operand& x) {
+                auto    l     = makeLayout(type, groups, &x.rows, &x.cols, &x.ld, tc.width);
+                int32_t count = tc.uniform ? int32_t(tc.batches[0]) : 1;
+                EXPECT_EQ(hipblasLtMatrixLayoutSetAttribute(
+                              l, HIPBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &count, sizeof(count)),
+                          HIPBLAS_STATUS_SUCCESS);
+                EXPECT_EQ(
+                    hipblasLtMatrixLayoutSetAttribute(l,
+                                                      HIPBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET,
+                                                      &x.stride,
+                                                      sizeof(x.stride)),
+                    HIPBLAS_STATUS_SUCCESS);
+                if(batchArray)
+                    EXPECT_EQ(hipblasLtMatrixLayoutSetAttribute(
+                                  l,
+                                  HIPBLASLT_GROUPED_MATRIX_LAYOUT_BATCH_COUNT_ARRAY_EXT,
+                                  &batchArray,
+                                  sizeof(batchArray)),
+                              HIPBLAS_STATUS_SUCCESS);
+                return l;
+            };
+            const std::array<hipblasLtMatrixLayout_t, 4> lays
+                = {layout(A), layout(B), layout(C), layout(D)};
+
+            hipblasLtMatmulDesc_t desc = nullptr;
+            EXPECT_EQ(hipblasLtMatmulDescCreate(&desc, HIPBLAS_COMPUTE_32F, HIP_R_32F),
+                      HIPBLAS_STATUS_SUCCESS);
+            hipblasOperation_t opA = HIPBLAS_OP_T, opB = HIPBLAS_OP_N;
+            EXPECT_EQ(hipblasLtMatmulDescSetAttribute(
+                          desc, HIPBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA)),
+                      HIPBLAS_STATUS_SUCCESS);
+            EXPECT_EQ(hipblasLtMatmulDescSetAttribute(
+                          desc, HIPBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB)),
+                      HIPBLAS_STATUS_SUCCESS);
+            hipblasLtMatmulPreference_t pref   = nullptr;
+            hipStream_t                 stream = nullptr;
+            ScopeExit                   cleanup{[&] {
+                if(stream)
+                    static_cast<void>(hipStreamDestroy(stream));
+                if(pref)
+                    hipblasLtMatmulPreferenceDestroy(pref);
+                hipblasLtMatmulDescDestroy(desc);
+                for(auto l : lays)
+                    hipblasLtMatrixLayoutDestroy(l);
+            }};
+            ASSERT_EQ(hipblasLtMatmulPreferenceCreate(&pref), HIPBLAS_STATUS_SUCCESS);
+            uint64_t wsLimit = kWorkspace;
+            ASSERT_EQ(
+                hipblasLtMatmulPreferenceSetAttribute(
+                    pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsLimit, sizeof(wsLimit)),
+                HIPBLAS_STATUS_SUCCESS);
+            auto setHint = [&](hipblasLtMatmulPreferenceAttributes_t attr, int64_t v) {
+                ASSERT_EQ(hipblasLtMatmulPreferenceSetAttribute(pref, attr, &v, sizeof(v)),
+                          HIPBLAS_STATUS_SUCCESS);
+            };
+            setHint(HIPBLASLT_MATMUL_PREF_GROUPED_DESC_D_MAX_ROWS_EXT,
+                    *std::max_element(m.begin(), m.end()));
+            setHint(HIPBLASLT_MATMUL_PREF_GROUPED_DESC_D_MAX_COLS_EXT,
+                    *std::max_element(n.begin(), n.end()));
+            setHint(HIPBLASLT_MATMUL_PREF_GROUPED_AVERAGE_REDUCTION_DIM, 32);
+            if(batchArray)
+                setHint(HIPBLASLT_MATMUL_PREF_GROUPED_MAX_TOTAL_BATCH_EXT, totalBatch);
+
+            hipblasLtMatmulHeuristicResult_t result{};
+            int                              count = 0;
+            ASSERT_EQ(
+                hipblasLtMatmulAlgoGetHeuristic(
+                    handle, desc, lays[0], lays[1], lays[2], lays[3], pref, 1, &result, &count),
+                HIPBLAS_STATUS_SUCCESS);
+            if(count == 0)
+                GTEST_SKIP() << "No grouped solution in the loaded library";
+
+            void* ws = allocWorkspace();
+            ASSERT_EQ(hipStreamCreate(&stream), hipSuccess);
+            const float alpha = 2.f, beta = 1.f;
+            auto        matmul = [&] {
+                return hipblasLtMatmul(handle,
+                                       desc,
+                                       &alpha,
+                                       A.ptrs,
+                                       lays[0],
+                                       B.ptrs,
+                                       lays[1],
+                                       &beta,
+                                       C.ptrs,
+                                       lays[2],
+                                       D.ptrs,
+                                       lays[3],
+                                       &result.algo,
+                                       ws,
+                                       kWorkspace,
+                                       stream);
+            };
+            auto at = [&](const Operand& x, int g, int64_t b, int64_t i, int64_t j) {
+                return toFloat(type, x.host[x.offset[g] + size_t(b * x.stride + j * x.ld[g] + i)]);
+            };
+            // Each batch of D against the host reference; elements outside the group's batches,
+            // including the gaps between batches, are unwritten.
+            auto matmulAndCheck = [&](const std::vector<int64_t>& counts) {
+                ASSERT_EQ(hipMemsetD16(D.dev, kUnwritten, D.host.size()), hipSuccess);
+                ASSERT_EQ(matmul(), HIPBLAS_STATUS_SUCCESS);
+                ASSERT_EQ(hipStreamSynchronize(stream), hipSuccess);
+                std::vector<uint16_t> out(D.host.size());
+                ASSERT_EQ(
+                    hipMemcpy(
+                        out.data(), D.dev, out.size() * sizeof(uint16_t), hipMemcpyDeviceToHost),
+                    hipSuccess);
+                for(int g = 0; g < groups; g++)
+                {
+                    SCOPED_TRACE(testing::Message()
+                                 << "group " << g << " batches " << batchOf(counts, g));
+                    int mismatches = 0;
+                    for(int64_t e = 0; e < capB[g] * D.stride; e++)
+                    {
+                        const int64_t b = e / D.stride, i = e % D.stride % D.ld[g],
+                                      j   = e % D.stride / D.ld[g];
+                        const bool inside = b < batchOf(counts, g) && i < m[g] && j < n[g];
+                        float      expect = toFloat(type, kUnwritten);
+                        if(inside)
+                        {
+                            float acc = 0.f;
+                            for(int64_t p = 0; p < k[g]; p++)
+                                acc += at(A, g, b, p, i) * at(B, g, b, p, j);
+                            expect = alpha * acc + beta * at(C, g, b, i, j);
+                        }
+                        const uint16_t raw = out[D.offset[g] + size_t(e)];
+                        const bool ok = inside ? toFloat(type, raw) == expect : raw == kUnwritten;
+                        if(!ok && mismatches++ < 5)
+                            ADD_FAILURE() << "batch " << b << " D(" << i << "," << j
+                                          << ") = " << toFloat(type, raw)
+                                          << (inside ? ", expected " : ", expected unwritten")
+                                          << (inside ? expect : 0.f);
+                    }
+                    EXPECT_EQ(mismatches, 0);
+                }
+            };
+            matmulAndCheck(tc.batches);
+            // Native arguments run one batch per gemm, so these calls always pack records.
+            expectLaunchPath(handle, desc, stream, false, matmul);
+            for(const auto& counts : tc.reruns)
+            {
+                std::vector<int32_t> narrow(counts.begin(), counts.end());
+                const bool           wide = tc.width == HIPBLASLT_INTEGER_WIDTH_64;
+                ASSERT_EQ(hipMemcpy(batchArray,
+                                    wide ? static_cast<const void*>(counts.data()) : narrow.data(),
+                                    counts.size() * (wide ? 8 : 4),
+                                    hipMemcpyHostToDevice),
+                          hipSuccess);
+                matmulAndCheck(counts);
+            }
+        }
     };
 
     // The 1 x 1 x 1 group comes first, so a kernel that needs a minimum M would read before
@@ -1727,6 +1972,170 @@ namespace
         hipblasLtMatmulPreferenceDestroy(pref);
         if(mxFound == 0 || fp8Found == 0)
             GTEST_SKIP() << "Needs grouped MX and FP8 solutions in the loaded library";
+    }
+
+    // Every group has the same number of batches, through BATCH_COUNT.
+    TEST_F(GroupedMatmul, smoke_UniformBatchesPerGroup)
+    {
+        BatchCase tc;
+        tc.groups  = {{48, 40, 32}, {16, 72, 8}, {0, 16, 16}, {96, 8, 64}, {24, 24, 0}};
+        tc.batches = {3};
+        tc.uniform = true;
+        runBatched(tc);
+    }
+
+    // The ragged-batch layout of an MoE layer: groups of one shape with their own batch
+    // counts, including none, which change between calls.
+    TEST_F(GroupedMatmul, smoke_BatchCountArray)
+    {
+        BatchCase tc;
+        tc.groups  = {{64, 48, 32}, {64, 48, 32}, {64, 48, 32}, {64, 48, 32}};
+        tc.batches = {2, 0, 5, 1};
+        tc.reruns  = {{1, 4, 0, 3}, {0, 0, 0, 8}};
+        runBatched(tc);
+    }
+
+    // Per-group shapes and batch counts; a count that is negative, or 2^32 or more in a 64-bit
+    // array, skips its group.
+    TEST_F(GroupedMatmul, smoke_BatchCountArrayPerGroupShapes)
+    {
+        for(int32_t width : {HIPBLASLT_INTEGER_WIDTH_32, HIPBLASLT_INTEGER_WIDTH_64})
+        {
+            SCOPED_TRACE(testing::Message() << "width " << width);
+            BatchCase tc;
+            tc.width   = width;
+            tc.groups  = {{48, 40, 32}, {16, 72, 8}, {96, 8, 64}, {24, 24, 0}};
+            tc.batches = {1, 3, 2, 2};
+            tc.reruns  = {{2, -1, 1, 3}};
+            if(width == HIPBLASLT_INTEGER_WIDTH_64)
+                tc.reruns.push_back({int64_t(1) << 32, 2, 0, 1});
+            runBatched(tc);
+        }
+    }
+
+    // No GPU work: each case is refused before a kernel is selected.
+    TEST_F(GroupedMatmul, smoke_RejectsInvalidBatches)
+    {
+        std::vector<int64_t>                   dims = {8, 16};
+        std::array<hipblasLtMatrixLayout_t, 4> lays;
+        for(auto& l : lays)
+            l = makeLayout(HIP_R_16F, 2, &dims, &dims, nullptr, HIPBLASLT_INTEGER_WIDTH_32);
+        hipblasLtMatmulDesc_t desc = nullptr;
+        ASSERT_EQ(hipblasLtMatmulDescCreate(&desc, HIPBLAS_COMPUTE_32F, HIP_R_32F),
+                  HIPBLAS_STATUS_SUCCESS);
+        hipblasLtMatmulDesc_t       mxDesc = makeTNDesc(HIPBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0);
+        hipblasLtMatmulPreference_t pref   = nullptr;
+        ASSERT_EQ(hipblasLtMatmulPreferenceCreate(&pref), HIPBLAS_STATUS_SUCCESS);
+        uint64_t wsLimit = kWorkspace;
+        ASSERT_EQ(hipblasLtMatmulPreferenceSetAttribute(
+                      pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsLimit, sizeof(wsLimit)),
+                  HIPBLAS_STATUS_SUCCESS);
+        int64_t maxDim = 16;
+        for(auto attr : {HIPBLASLT_MATMUL_PREF_GROUPED_DESC_D_MAX_ROWS_EXT,
+                         HIPBLASLT_MATMUL_PREF_GROUPED_DESC_D_MAX_COLS_EXT})
+            ASSERT_EQ(hipblasLtMatmulPreferenceSetAttribute(pref, attr, &maxDim, sizeof(maxDim)),
+                      HIPBLAS_STATUS_SUCCESS);
+
+        hipblasLtMatmulHeuristicResult_t result{};
+        int                              count     = 0;
+        auto                             heuristic = [&](hipblasLtMatmulDesc_t d = nullptr) {
+            return hipblasLtMatmulAlgoGetHeuristic(
+                handle, d ? d : desc, lays[0], lays[1], lays[2], lays[3], pref, 1, &result, &count);
+        };
+        auto set = [&](hipblasLtMatrixLayout_t l, hipblasLtMatrixLayoutAttribute_t attr, auto v) {
+            EXPECT_EQ(hipblasLtMatrixLayoutSetAttribute(l, attr, &v, sizeof(v)),
+                      HIPBLAS_STATUS_SUCCESS);
+        };
+        auto setAll = [&](hipblasLtMatrixLayoutAttribute_t attr, auto v) {
+            for(auto l : lays)
+                set(l, attr, v);
+        };
+
+        // D has two batches per group, A, B and C one.
+        set(lays[3], HIPBLASLT_MATRIX_LAYOUT_BATCH_COUNT, int32_t(2));
+        EXPECT_EQ(heuristic(), HIPBLAS_STATUS_INVALID_VALUE);
+        setAll(HIPBLASLT_MATRIX_LAYOUT_BATCH_COUNT, int32_t(2));
+        EXPECT_EQ(heuristic(), HIPBLAS_STATUS_SUCCESS);
+        // MX scaling takes one batch per group.
+        std::array<hipblasLtMatrixLayout_t, 4> mxLays = {
+            makeLayout(HIP_R_8F_E4M3, 2, nullptr, &dims, nullptr, HIPBLASLT_INTEGER_WIDTH_32, 32),
+            makeLayout(HIP_R_8F_E4M3, 2, nullptr, &dims, nullptr, HIPBLASLT_INTEGER_WIDTH_32, 32),
+            makeLayout(HIP_R_16BF, 2, &dims, &dims, nullptr, HIPBLASLT_INTEGER_WIDTH_32),
+            makeLayout(HIP_R_16BF, 2, &dims, &dims, nullptr, HIPBLASLT_INTEGER_WIDTH_32)};
+        auto mxHeuristic = [&] {
+            return hipblasLtMatmulAlgoGetHeuristic(handle,
+                                                   mxDesc,
+                                                   mxLays[0],
+                                                   mxLays[1],
+                                                   mxLays[2],
+                                                   mxLays[3],
+                                                   pref,
+                                                   1,
+                                                   &result,
+                                                   &count);
+        };
+        EXPECT_EQ(mxHeuristic(), HIPBLAS_STATUS_SUCCESS);
+        for(auto l : mxLays)
+            set(l, HIPBLASLT_MATRIX_LAYOUT_BATCH_COUNT, int32_t(2));
+        EXPECT_EQ(mxHeuristic(), HIPBLAS_STATUS_INVALID_VALUE);
+        // A batch stride of 2^32 elements or more, or a negative one.
+        for(int64_t stride : {int64_t(1) << 32, int64_t(-1)})
+        {
+            set(lays[1], HIPBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, stride);
+            EXPECT_EQ(heuristic(), HIPBLAS_STATUS_INVALID_VALUE);
+        }
+        // With one batch per group the stride is unused.
+        setAll(HIPBLASLT_MATRIX_LAYOUT_BATCH_COUNT, int32_t(1));
+        EXPECT_EQ(heuristic(), HIPBLAS_STATUS_SUCCESS);
+        set(lays[1], HIPBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, int64_t(0));
+        // No batches.
+        setAll(HIPBLASLT_MATRIX_LAYOUT_BATCH_COUNT, int32_t(0));
+        EXPECT_EQ(heuristic(), HIPBLAS_STATUS_INVALID_VALUE);
+        setAll(HIPBLASLT_MATRIX_LAYOUT_BATCH_COUNT, int32_t(1));
+        // A batch count array on D only, then on all layouts without and with the total
+        // batch hint.
+        const void* array = keep(uploadDims({1, 2}, HIPBLASLT_INTEGER_WIDTH_32));
+        set(lays[3], HIPBLASLT_GROUPED_MATRIX_LAYOUT_BATCH_COUNT_ARRAY_EXT, array);
+        EXPECT_EQ(heuristic(), HIPBLAS_STATUS_INVALID_VALUE);
+        setAll(HIPBLASLT_GROUPED_MATRIX_LAYOUT_BATCH_COUNT_ARRAY_EXT, array);
+        EXPECT_EQ(heuristic(), HIPBLAS_STATUS_INVALID_VALUE);
+        int64_t totalBatch = 3;
+        ASSERT_EQ(
+            hipblasLtMatmulPreferenceSetAttribute(pref,
+                                                  HIPBLASLT_MATMUL_PREF_GROUPED_MAX_TOTAL_BATCH_EXT,
+                                                  &totalBatch,
+                                                  sizeof(totalBatch)),
+            HIPBLAS_STATUS_SUCCESS);
+        EXPECT_EQ(heuristic(), HIPBLAS_STATUS_SUCCESS);
+        // The array reads back; a regular layout takes none.
+        const void* readBack = nullptr;
+        size_t      written  = 0;
+        EXPECT_EQ(
+            hipblasLtMatrixLayoutGetAttribute(lays[0],
+                                              HIPBLASLT_GROUPED_MATRIX_LAYOUT_BATCH_COUNT_ARRAY_EXT,
+                                              &readBack,
+                                              sizeof(readBack),
+                                              &written),
+            HIPBLAS_STATUS_SUCCESS);
+        EXPECT_EQ(readBack, array);
+        hipblasLtMatrixLayout_t regular = nullptr;
+        ASSERT_EQ(hipblasLtMatrixLayoutCreate(&regular, HIP_R_16F, 8, 8, 8),
+                  HIPBLAS_STATUS_SUCCESS);
+        EXPECT_EQ(
+            hipblasLtMatrixLayoutSetAttribute(regular,
+                                              HIPBLASLT_GROUPED_MATRIX_LAYOUT_BATCH_COUNT_ARRAY_EXT,
+                                              &array,
+                                              sizeof(array)),
+            HIPBLAS_STATUS_INVALID_VALUE);
+
+        hipblasLtMatrixLayoutDestroy(regular);
+        hipblasLtMatmulPreferenceDestroy(pref);
+        hipblasLtMatmulDescDestroy(mxDesc);
+        hipblasLtMatmulDescDestroy(desc);
+        for(auto l : lays)
+            hipblasLtMatrixLayoutDestroy(l);
+        for(auto l : mxLays)
+            hipblasLtMatrixLayoutDestroy(l);
     }
 
     TEST_F(GroupedMatmul, smoke_AttributeValidation)

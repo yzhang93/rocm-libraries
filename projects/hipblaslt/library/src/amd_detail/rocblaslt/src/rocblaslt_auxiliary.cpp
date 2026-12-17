@@ -157,6 +157,8 @@ inline int64_t* rocblaslt_grouped_hint_field(rocblaslt_matmul_preference        
         return &pref->grouped.max_total_rows;
     case ROCBLASLT_MATMUL_PREF_GROUPED_DESC_D_MAX_TOTAL_COLS_EXT:
         return &pref->grouped.max_total_cols;
+    case ROCBLASLT_MATMUL_PREF_GROUPED_MAX_TOTAL_BATCH_EXT:
+        return &pref->grouped.max_total_batch;
     default:
         return nullptr;
     }
@@ -1540,6 +1542,7 @@ rocblaslt_status rocblaslt_matrix_layout_set_attribute(rocblaslt_matrix_layout  
             case ROCBLASLT_GROUPED_MATRIX_LAYOUT_ROWS_ARRAY:
             case ROCBLASLT_GROUPED_MATRIX_LAYOUT_COLS_ARRAY:
             case ROCBLASLT_GROUPED_MATRIX_LAYOUT_LD_ARRAY:
+            case ROCBLASLT_GROUPED_MATRIX_LAYOUT_BATCH_COUNT_ARRAY_EXT:
             {
                 if(matLayout->batch_mode != HIPBLASLT_BATCH_MODE_GROUPED)
                 {
@@ -1555,7 +1558,9 @@ rocblaslt_status rocblaslt_matrix_layout_set_attribute(rocblaslt_matrix_layout  
                                        ? &matLayout->rows_array
                                    : attr == ROCBLASLT_GROUPED_MATRIX_LAYOUT_COLS_ARRAY
                                        ? &matLayout->cols_array
-                                       : &matLayout->ld_array;
+                                   : attr == ROCBLASLT_GROUPED_MATRIX_LAYOUT_LD_ARRAY
+                                       ? &matLayout->ld_array
+                                       : &matLayout->batch_count_array;
                 memcpy(dst, buf, sizeof(const void*));
                 break;
             }
@@ -1752,6 +1757,7 @@ rocblaslt_status rocblaslt_matrix_layout_get_attribute(rocblaslt_matrix_layout  
             case ROCBLASLT_GROUPED_MATRIX_LAYOUT_ROWS_ARRAY:
             case ROCBLASLT_GROUPED_MATRIX_LAYOUT_COLS_ARRAY:
             case ROCBLASLT_GROUPED_MATRIX_LAYOUT_LD_ARRAY:
+            case ROCBLASLT_GROUPED_MATRIX_LAYOUT_BATCH_COUNT_ARRAY_EXT:
             {
                 if(sizeWritten)
                     *sizeWritten = sizeof(const void*);
@@ -1766,7 +1772,9 @@ rocblaslt_status rocblaslt_matrix_layout_get_attribute(rocblaslt_matrix_layout  
                                       ? matLayout->rows_array
                                   : attr == ROCBLASLT_GROUPED_MATRIX_LAYOUT_COLS_ARRAY
                                       ? matLayout->cols_array
-                                      : matLayout->ld_array;
+                                  : attr == ROCBLASLT_GROUPED_MATRIX_LAYOUT_LD_ARRAY
+                                      ? matLayout->ld_array
+                                      : matLayout->batch_count_array;
                 memcpy(buf, &src, sizeof(const void*));
                 break;
             }
@@ -3296,6 +3304,7 @@ rocblaslt_status
         case ROCBLASLT_MATMUL_PREF_GROUPED_DESC_D_MAX_COLS_EXT:
         case ROCBLASLT_MATMUL_PREF_GROUPED_DESC_D_MAX_TOTAL_ROWS_EXT:
         case ROCBLASLT_MATMUL_PREF_GROUPED_DESC_D_MAX_TOTAL_COLS_EXT:
+        case ROCBLASLT_MATMUL_PREF_GROUPED_MAX_TOTAL_BATCH_EXT:
         {
             if(dataSize < sizeof(int64_t))
             {
@@ -3446,6 +3455,7 @@ rocblaslt_status
         case ROCBLASLT_MATMUL_PREF_GROUPED_DESC_D_MAX_COLS_EXT:
         case ROCBLASLT_MATMUL_PREF_GROUPED_DESC_D_MAX_TOTAL_ROWS_EXT:
         case ROCBLASLT_MATMUL_PREF_GROUPED_DESC_D_MAX_TOTAL_COLS_EXT:
+        case ROCBLASLT_MATMUL_PREF_GROUPED_MAX_TOTAL_BATCH_EXT:
             if(sizeInBytes == 0)
             {
                 *sizeWritten = sizeof(int64_t);

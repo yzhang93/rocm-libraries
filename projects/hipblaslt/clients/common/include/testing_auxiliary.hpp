@@ -1359,6 +1359,7 @@ void testing_aux_matmul_pref_get_attr_bad_arg(const Arguments& arg)
                                int64_t{16});
     get_with_null_size_written(HIPBLASLT_MATMUL_PREF_GROUPED_DESC_D_MAX_TOTAL_COLS_EXT,
                                int64_t{17});
+    get_with_null_size_written(HIPBLASLT_MATMUL_PREF_GROUPED_MAX_TOTAL_BATCH_EXT, int64_t{18});
 }
 
 void testing_aux_matmul_pref_get_attr(const Arguments& arg)

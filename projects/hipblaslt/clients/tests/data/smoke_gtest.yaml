@@ -197,6 +197,26 @@ Tests:
   api_method: 3
   gpu_arch_exclude: '11\d{2}|120\d{1}'
 
+# Batches within each group through the grouped C API: one batch count and one batch stride
+# per matrix for every group, with the batches not packed.
+- name: grouped_gemm_c_api_batched_smoke
+  category: smoke
+  function:
+    matmul: *hpa_half_precisions_fp_16_32_dst
+  matrix_size:
+    - { M: 64, N: 48, K: 32, lda: 32, ldb: 32, ldc: 64, ldd: 64, stride_a: 2112, stride_b: 1600, stride_c: 3136, stride_d: 3136 }
+    - { M: 64, N: 48, K: 32, lda: 32, ldb: 32, ldc: 64, ldd: 64, stride_a: 2112, stride_b: 1600, stride_c: 3136, stride_d: 3136 }
+    - { M: 64, N: 48, K: 32, lda: 32, ldb: 32, ldc: 64, ldd: 64, stride_a: 2112, stride_b: 1600, stride_c: 3136, stride_d: 3136 }
+  transA: T
+  transB: N
+  grouped_gemm: 3
+  batch_count: [2, 3]
+  alpha: 2
+  beta: [ 0.0, 1.0 ]
+  unit_check: 1
+  api_method: 3
+  gpu_arch_exclude: '11\d{2}|120\d{1}'
+
 # MXFP8 and MXFP4 grouped GEMM through the grouped C API, with pre-swizzled scales
 # (1001 = Block_32_UE8M0_32_8_EXT), the layout of every gfx950 MX grouped kernel.
 - name: grouped_gemm_c_api_mx_smoke
