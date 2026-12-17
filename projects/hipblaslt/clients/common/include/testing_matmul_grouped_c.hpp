@@ -28,9 +28,15 @@ inline std::string groupedCApiUnsupportedReason(const Arguments& arg)
         return "does not take user arguments";
     if(arg.algo_method != 0)
         return "supports only --algo_method heuristic";
-    if(arg.bias_vector || arg.activation_type != hipblaslt_activation_type::none || arg.use_e
-       || arg.gradient)
-        return "supports no epilogue, bias or aux output";
+    if(arg.use_e || arg.gradient)
+        return "supports no aux output or gradient";
+    if(arg.activation_type != hipblaslt_activation_type::none
+       && arg.activation_type != hipblaslt_activation_type::relu
+       && arg.activation_type != hipblaslt_activation_type::gelu
+       && arg.activation_type != hipblaslt_activation_type::swish)
+        return "supports only the relu, gelu and swish activations";
+    if(arg.bias_vector && arg.bias_stride > 0)
+        return "takes one bias vector per group, not a bias stride";
     if(arg.scaleB != arg.scaleA
        || (arg.scaleA != hipblaslt_scaling_format::none && !isBlockScaling(arg.scaleA)))
         return "supports only the MX scale modes, the same on A and B";
@@ -48,13 +54,13 @@ inline std::string groupedCApiUnsupportedReason(const Arguments& arg)
 
 // One grouped problem for the C API: grouped layouts shared by all rotating blocks, and per
 // block a descriptor and device arrays of the per-group A, B, C and D pointers, and of the
-// MX scale pointers. The descriptor holds the size hints and the launch setup, so each
-// block keeps its own.
+// MX scale and bias pointers. The descriptor holds the size hints and the launch setup, so
+// each block keeps its own.
 class GroupedCApiProblem
 {
 public:
-    // a, b, c and d, and scaleA and scaleB with MX, are [block][group] device addresses.
-    // Check status() before use.
+    // a, b, c and d, scaleA and scaleB with MX, and bias with a bias epilogue, are
+    // [block][group] device addresses. Check status() before use.
     GroupedCApiProblem(hipblasLtHandle_t                      handle,
                        const Arguments&                       arg,
                        hipblasOperation_t                     transA,
@@ -72,6 +78,11 @@ public:
                        const std::vector<std::vector<void*>>& d,
                        const std::vector<std::vector<void*>>& scaleA,
                        const std::vector<std::vector<void*>>& scaleB,
+                       hipblasLtEpilogue_t                    epilogue,
+                       float                                  act0,
+                       float                                  act1,
+                       hipDataType                            biasType,
+                       const std::vector<std::vector<void*>>& bias,
                        size_t                                 maxWorkspaceBytes)
         : handle_(handle)
     {
@@ -95,6 +106,9 @@ public:
                 return;
             if(arg.scaleA != hipblaslt_scaling_format::none
                && !setScales(descs_.back(), arg.scaleA, scaleA[blk], scaleB[blk]))
+                return;
+            if(epilogue != HIPBLASLT_EPILOGUE_DEFAULT
+               && !setEpilogue(descs_.back(), epilogue, act0, act1, biasType, bias, blk))
                 return;
         }
 
@@ -135,7 +149,7 @@ public:
         for(auto l : {layA_, layB_, layC_, layD_})
             if(l)
                 hipblasLtMatrixLayoutDestroy(l);
-        for(auto* ptrs : {&ptrsA_, &ptrsB_, &ptrsC_, &ptrsD_, &dims_, &scales_})
+        for(auto* ptrs : {&ptrsA_, &ptrsB_, &ptrsC_, &ptrsD_, &dims_, &scales_, &biases_})
             for(void* p : *ptrs)
                 static_cast<void>(hipFree(p));
     }
@@ -280,6 +294,37 @@ private:
                    desc, HIPBLASLT_MATMUL_DESC_B_SCALE_POINTER, &arrayB, sizeof(arrayB)));
     }
 
+    // bias is empty without a bias epilogue; with one, the bias pointer is a device array of
+    // block blk's per-group bias pointers.
+    bool setEpilogue(hipblasLtMatmulDesc_t                  desc,
+                     hipblasLtEpilogue_t                    epilogue,
+                     float                                  act0,
+                     float                                  act1,
+                     hipDataType                            biasType,
+                     const std::vector<std::vector<void*>>& bias,
+                     size_t                                 blk)
+    {
+        if(!ok(hipblasLtMatmulDescSetAttribute(
+               desc, HIPBLASLT_MATMUL_DESC_EPILOGUE, &epilogue, sizeof(epilogue)))
+           || !ok(hipblasLtMatmulDescSetAttribute(
+               desc, HIPBLASLT_MATMUL_DESC_EPILOGUE_ACT_ARG0_EXT, &act0, sizeof(act0)))
+           || !ok(hipblasLtMatmulDescSetAttribute(
+               desc, HIPBLASLT_MATMUL_DESC_EPILOGUE_ACT_ARG1_EXT, &act1, sizeof(act1))))
+            return false;
+        if(bias.empty())
+            return true;
+        int32_t perGroup = 1;
+        if(!upload(biases_, bias[blk]))
+            return false;
+        void* array = biases_.back();
+        return ok(hipblasLtMatmulDescSetAttribute(
+                   desc, HIPBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &biasType, sizeof(biasType)))
+               && ok(hipblasLtMatmulDescSetAttribute(
+                   desc, HIPBLASLT_MATMUL_DESC_BIAS_BATCH_STRIDE, &perGroup, sizeof(perGroup)))
+               && ok(hipblasLtMatmulDescSetAttribute(
+                   desc, HIPBLASLT_MATMUL_DESC_BIAS_POINTER, &array, sizeof(array)));
+    }
+
     // A dimension shared by every group uses the scalar layout attribute, which lets the
     // library check kernels against the real size; otherwise it is a device array.
     bool makeLayout(hipblasLtMatrixLayout_t&    layout,
@@ -331,5 +376,5 @@ private:
     hipblasLtMatrixLayout_t            layD_ = nullptr;
     hipblasLtMatmulPreference_t        pref_ = nullptr;
     std::vector<hipblasLtMatmulDesc_t> descs_;
-    std::vector<void*>                 ptrsA_, ptrsB_, ptrsC_, ptrsD_, dims_, scales_;
+    std::vector<void*>                 ptrsA_, ptrsB_, ptrsC_, ptrsD_, dims_, scales_, biases_;
 };

@@ -6631,6 +6631,12 @@ void testing_matmul_with_bias(const Arguments& arg,
                     sa[b][gemmIdx] = dScaleA[gemmIdx].as<char>() + b * size_scaleAVec[gemmIdx];
                     sb[b][gemmIdx] = dScaleB[gemmIdx].as<char>() + b * size_scaleBVec[gemmIdx];
                 }
+            std::vector<std::vector<void*>> bias(arg.bias_vector ? block_count : 0,
+                                                 std::vector<void*>(gemm_count));
+            for(int32_t b = 0; b < int32_t(bias.size()); b++)
+                for(int gemmIdx = 0; gemmIdx < gemm_count; gemmIdx++)
+                    bias[b][gemmIdx] = dBias[gemmIdx].as<char>()
+                                       + b * size_bias[gemmIdx] * realDataTypeSize(Tbias);
             groupedC = std::make_unique<GroupedCApiProblem>(handle,
                                                             arg,
                                                             transA,
@@ -6648,6 +6654,11 @@ void testing_matmul_with_bias(const Arguments& arg,
                                                             dd,
                                                             sa,
                                                             sb,
+                                                            epilogue[0],
+                                                            act0[0],
+                                                            act1[0],
+                                                            Tbias,
+                                                            bias,
                                                             max_workspace_size);
             EXPECT_HIPBLAS_STATUS(groupedC->status(), HIPBLAS_STATUS_SUCCESS);
             EXPECT_HIPBLAS_STATUS(groupedC->heuristic(requestAlgoCount, heuristicResult),

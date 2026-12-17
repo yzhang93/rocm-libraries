@@ -6,6 +6,7 @@ Full documentation for hipBLASLt is available at [rocm.docs.amd.com/projects/hip
 
 ### Added
 
+* Bias and activation epilogues for grouped `hipblasLtMatmul` (layouts from `hipblasLtGroupedMatrixLayoutCreate`): `HIPBLASLT_EPILOGUE_BIAS`, and `HIPBLASLT_EPILOGUE_RELU`, `HIPBLASLT_EPILOGUE_GELU` and `HIPBLASLT_EPILOGUE_SWISH_EXT` with or without bias. With `HIPBLASLT_MATMUL_DESC_BIAS_BATCH_STRIDE` set to 1, as in cuBLASLt, `HIPBLASLT_MATMUL_DESC_BIAS_POINTER` is a device array of `groupCount` pointers to each group's bias vector; with 0, the default, it is one bias vector for every group. Other epilogues, and other bias batch strides, still return `HIPBLAS_STATUS_INVALID_VALUE`. A call with per-group bias pointers packs records before the GEMM rather than running in a single launch. `hipblaslt-bench --api_method grouped_gemm_c` accepts `--bias_vector` and `--activation_type relu|gelu|swish`.
 * `hipblaslt-bench --partitions N --split_dim M|N|B`, which runs `testing_matmul` through the
   experimental `PartitionedGemm` (see Experimental) with the same data, reference and verification,
   and `samples/31_hipblaslt_gemm_partitioned_ext`.

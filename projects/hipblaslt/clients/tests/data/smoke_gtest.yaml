@@ -197,6 +197,45 @@ Tests:
   api_method: 3
   gpu_arch_exclude: '11\d{2}|120\d{1}'
 
+# Bias and activation epilogues through the grouped C API, with a device array of per-group
+# bias pointers.
+- name: grouped_gemm_c_api_bias_relu_smoke
+  category: smoke
+  function:
+    matmul: *hpa_half_precisions_fp_16_32_dst
+  M: [64, 127]
+  N: [48, 17]
+  K: [32, 40]
+  transA: T
+  transB: N
+  grouped_gemm: 8
+  alpha: 2
+  beta: [ 0.0, 1.0 ]
+  bias_vector: [0, 1]
+  activation_type: [none, relu]
+  unit_check: 1
+  api_method: 3
+  gpu_arch_exclude: '11\d{2}|120\d{1}'
+
+- name: grouped_gemm_c_api_bias_gelu_swish_smoke
+  category: smoke
+  function:
+    matmul: *hpa_half_precisions_fp_16_32_dst
+  M: [64, 127]
+  N: [48, 17]
+  K: [32, 40]
+  transA: T
+  transB: N
+  grouped_gemm: 8
+  alpha: 2
+  beta: [ 0.0, 1.0 ]
+  bias_vector: [0, 1]
+  activation_type: [gelu, swish]
+  unit_check: 0
+  norm_check: 1
+  api_method: 3
+  gpu_arch_exclude: '11\d{2}|120\d{1}'
+
 # MXFP8 and MXFP4 grouped GEMM through the grouped C API, with pre-swizzled scales
 # (1001 = Block_32_UE8M0_32_8_EXT), the layout of every gfx950 MX grouped kernel.
 - name: grouped_gemm_c_api_mx_smoke
@@ -213,6 +252,26 @@ Tests:
   grouped_gemm: 8
   alpha: 1.0
   beta: [ 0.0, 1.0 ]
+  norm_check: 1
+  api_method: 3
+  gpu_arch: '950'
+
+- name: grouped_gemm_c_api_mx_bias_relu_smoke
+  category: smoke
+  function:
+    matmul:
+    - { a_type: f8_r, b_type: f8_r, c_type: bf16_r, d_type: bf16_r, compute_type: c_f32_r, scaleA: 1001, scaleB: 1001, scale_type: f32_r}
+    - { a_type: f4_r, b_type: f4_r, c_type: f16_r, d_type: f16_r, compute_type: c_f32_r, scaleA: 1001, scaleB: 1001, scale_type: f32_r}
+  M: [64, 128]
+  N: [48, 96]
+  K: [256, 512]
+  transA: T
+  transB: N
+  grouped_gemm: 8
+  alpha: 1.0
+  beta: [ 0.0, 1.0 ]
+  bias_vector: 1
+  activation_type: relu
   norm_check: 1
   api_method: 3
   gpu_arch: '950'

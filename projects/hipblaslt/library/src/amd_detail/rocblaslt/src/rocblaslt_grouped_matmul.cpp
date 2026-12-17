@@ -207,6 +207,31 @@ namespace
         return static_cast<int64_t>(desc->op_A == HIPBLAS_OP_N ? matA->n : matA->m);
     }
 
+    bool epilogueSupported(rocblaslt_epilogue epilogue)
+    {
+        switch(epilogue)
+        {
+        case ROCBLASLT_EPILOGUE_DEFAULT:
+        case ROCBLASLT_EPILOGUE_BIAS:
+        case ROCBLASLT_EPILOGUE_RELU:
+        case ROCBLASLT_EPILOGUE_RELU_BIAS:
+        case ROCBLASLT_EPILOGUE_GELU:
+        case ROCBLASLT_EPILOGUE_GELU_BIAS:
+        case ROCBLASLT_EPILOGUE_SWISH_EXT:
+        case ROCBLASLT_EPILOGUE_SWISH_BIAS_EXT:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    // With a bias epilogue, BIAS_BATCH_STRIDE 1 makes the bias pointer a device array of
+    // per-group bias pointers; 0 makes it one bias vector for every group.
+    bool perGroupBias(rocblaslt_matmul_desc desc)
+    {
+        return is_bias_enabled(desc->epilogue) && desc->bias_stride == 1;
+    }
+
     rocblaslt_status validateGrouped(rocblaslt_matmul_desc   desc,
                                      rocblaslt_matrix_layout matA,
                                      rocblaslt_matrix_layout matB,
@@ -274,11 +299,24 @@ namespace
                       "same on A and B");
             return rocblaslt_status_invalid_value;
         }
-        if(desc->epilogue != ROCBLASLT_EPILOGUE_DEFAULT || desc->bias || desc->e
-           || (!mx && (desc->scaleA || desc->scaleB)) || desc->scaleC || desc->scaleD
+        if(!epilogueSupported(desc->epilogue))
+        {
+            log_error(__func__,
+                      "grouped GEMM supports only the BIAS, RELU, GELU and SWISH_EXT epilogues, "
+                      "and RELU, GELU and SWISH_EXT with bias",
+                      desc->epilogue);
+            return rocblaslt_status_invalid_value;
+        }
+        if(desc->bias_stride != 0 && desc->bias_stride != 1)
+        {
+            log_error(__func__, "grouped bias batch stride must be 0 or 1", desc->bias_stride);
+            return rocblaslt_status_invalid_value;
+        }
+        if(desc->e || (!mx && (desc->scaleA || desc->scaleB)) || desc->scaleC || desc->scaleD
            || desc->scaleE || desc->amaxD)
         {
-            log_error(__func__, "grouped GEMM does not support epilogues or scaling other than MX");
+            log_error(__func__,
+                      "grouped GEMM does not support an aux output or scaling other than MX");
             return rocblaslt_status_invalid_value;
         }
         RocblasltFusionInfo fusedInfo;
@@ -441,6 +479,10 @@ namespace
         _rocblaslt_matmul_desc hostDesc;
         hostDesc.copy(*desc);
         hostDesc.pointermode = rocblaslt_pointer_mode_host;
+        // Each placeholder problem has its own bias vector, whatever the bias batch stride.
+        hostDesc.bias_stride = 0;
+        if(is_bias_enabled(desc->epilogue))
+            hostDesc.bias = reinterpret_cast<void*>(0x7000);
         if(isMX(desc))
         {
             hostDesc.scaleA = reinterpret_cast<void*>(0x5000);
@@ -591,6 +633,8 @@ namespace
         int32_t            mxBlock;
         int32_t            mxKBlockMultiple;
         int32_t            mxFreeMultiple;
+        // Per-group bias pointers, or null when the record template holds the bias, if any.
+        const void* const* biasPtrs;
     };
 
     // Element g of a user array, which need not be aligned to its elements: the native
@@ -714,6 +758,8 @@ namespace
             mxScaleStrides(args, k, m, args.transA, r.strideMXSA1, r.strideMXSA2);
             mxScaleStrides(args, k, n, !args.transB, r.strideMXSB1, r.strideMXSB2);
         }
+        if(args.biasPtrs)
+            r.bias = loadElement<void*>(args.biasPtrs, g);
         records[g] = r;
     }
 
@@ -848,6 +894,9 @@ namespace
         // False if a value cannot be encoded; the caller then packs records.
         bool build(const PackArgs& args, const GroupedRecord& templ, bool mx, Block& out)
         {
+            // The block has no slot for per-group bias pointers.
+            if(args.biasPtrs)
+                return false;
             uint64_t    s[kSlotsMX] = {};
             const auto& a           = args.a;
             const auto& b           = args.b;
@@ -922,6 +971,11 @@ namespace
         rocblaslt_compute_type computeType;
         bool                   mx = false;
         Placeholders           placeholders;
+        // The record template holds the activation and bias type.
+        rocblaslt_epilogue epilogue;
+        hipDataType        biasType;
+        float              act0;
+        float              act1;
 
         std::shared_ptr<void> gemmData;
         GroupedRecord         templ;
@@ -1073,6 +1127,11 @@ rocblaslt_status rocblaslt_grouped_matmul(rocblaslt_handle             handle,
         log_error(__func__, "invalid data pointer");
         return rocblaslt_status_invalid_pointer;
     }
+    if(is_bias_enabled(desc->epilogue) && desc->bias == nullptr)
+    {
+        log_error(__func__, "a bias epilogue needs the bias pointer");
+        return rocblaslt_status_invalid_pointer;
+    }
     if(algo == nullptr || !desc->grouped_hints_set)
     {
         log_error(__func__,
@@ -1114,7 +1173,9 @@ rocblaslt_status rocblaslt_grouped_matmul(rocblaslt_handle             handle,
                      && launch->opB == desc->op_B && launch->typeA == matA->type
                      && launch->typeB == matB->type && launch->typeC == matC->type
                      && launch->typeD == matD->type && launch->computeType == desc->compute_type
-                     && launch->mx == mx && launch->placeholders == bound;
+                     && launch->mx == mx && launch->placeholders == bound
+                     && launch->epilogue == desc->epilogue && launch->biasType == desc->bias_type
+                     && launch->act0 == desc->act0 && launch->act1 == desc->act1;
         if(!reuse)
         {
             launch = std::make_shared<GroupedLaunch>();
@@ -1187,6 +1248,10 @@ rocblaslt_status rocblaslt_grouped_matmul(rocblaslt_handle             handle,
             launch->computeType   = desc->compute_type;
             launch->mx            = mx;
             launch->placeholders  = bound;
+            launch->epilogue      = desc->epilogue;
+            launch->biasType      = desc->bias_type;
+            launch->act0          = desc->act0;
+            launch->act1          = desc->act1;
             // Read once per launch: changing HIPBLASLT_GROUPED_NATIVE_ARGS later does not
             // change a launch the descriptor has cached.
             launch->native
@@ -1229,11 +1294,17 @@ rocblaslt_status rocblaslt_grouped_matmul(rocblaslt_handle             handle,
             args.alphaPtr  = alpha;
             args.betaPtr   = beta;
         }
+        // The cached template holds the placeholder bias pointer.
+        GroupedRecord templ = launch->templ;
+        if(perGroupBias(desc))
+            args.biasPtrs = static_cast<const void* const*>(desc->bias);
+        else if(is_bias_enabled(desc->epilogue))
+            templ.bias = desc->bias;
 
         if(launch->native)
         {
             nativeargs::Block block;
-            if(nativeargs::build(args, launch->templ, mx, block))
+            if(nativeargs::build(args, templ, mx, block))
             {
                 log_api(__func__,
                         "groupCount",
@@ -1259,7 +1330,7 @@ rocblaslt_status rocblaslt_grouped_matmul(rocblaslt_handle             handle,
                                            dim3(block),
                                            0,
                                            stream,
-                                           mxTemplate(launch->templ),
+                                           mxTemplate(templ),
                                            args,
                                            static_cast<GroupedRecordMX*>(workspace))
                  : rocblaslt_launch_kernel(&packGroupedRecords<GroupedRecord>,
@@ -1267,7 +1338,7 @@ rocblaslt_status rocblaslt_grouped_matmul(rocblaslt_handle             handle,
                                            dim3(block),
                                            0,
                                            stream,
-                                           launch->templ,
+                                           templ,
                                            args,
                                            static_cast<GroupedRecord*>(workspace));
         if(packed != hipSuccess)

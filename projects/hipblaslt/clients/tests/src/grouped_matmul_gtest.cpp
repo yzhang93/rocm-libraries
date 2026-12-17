@@ -86,6 +86,14 @@ namespace
         // D and alpha: one as above, one with misaligned arrays, which packs records, and
         // one as above again. Replay them and check each D. Needs host scalars.
         bool replayMixedPaths = false;
+        // A bias epilogue adds a bias vector of D's type along the rows of D: one for every
+        // group, or with perGroupBias one per group through a device array of pointers
+        // (BIAS_BATCH_STRIDE 1), which packs records.
+        hipblasLtEpilogue_t epilogue     = HIPBLASLT_EPILOGUE_DEFAULT;
+        bool                perGroupBias = false;
+        // Then further calls, one per entry, with the descriptor switched to this epilogue
+        // and new bias values in new buffers; the heuristic is not run again.
+        std::vector<hipblasLtEpilogue_t> epilogueReruns;
     };
 
     constexpr size_t kWorkspace = size_t{64} << 20;
@@ -124,6 +132,39 @@ namespace
             memcpy(&v, &b, sizeof(v));
         }
         return v;
+    }
+
+    bool hasBias(hipblasLtEpilogue_t epilogue)
+    {
+        return epilogue == HIPBLASLT_EPILOGUE_BIAS || epilogue == HIPBLASLT_EPILOGUE_RELU_BIAS
+               || epilogue == HIPBLASLT_EPILOGUE_GELU_BIAS
+               || epilogue == HIPBLASLT_EPILOGUE_SWISH_BIAS_EXT;
+    }
+
+    // GELU with the tanh approximation and swish with beta = 1, as the kernels compute them.
+    float activate(hipblasLtEpilogue_t epilogue, float x)
+    {
+        switch(epilogue)
+        {
+        case HIPBLASLT_EPILOGUE_RELU:
+        case HIPBLASLT_EPILOGUE_RELU_BIAS:
+            return std::max(x, 0.f);
+        case HIPBLASLT_EPILOGUE_GELU:
+        case HIPBLASLT_EPILOGUE_GELU_BIAS:
+            return 0.5f * x * (1.f + std::tanh(0.7978845608f * (x + 0.044715f * x * x * x)));
+        case HIPBLASLT_EPILOGUE_SWISH_EXT:
+        case HIPBLASLT_EPILOGUE_SWISH_BIAS_EXT:
+            return x / (1.f + std::exp(-x));
+        default:
+            return x;
+        }
+    }
+
+    // GELU and swish of the tests' integer sums are not exact in D's type.
+    bool exactEpilogue(hipblasLtEpilogue_t epilogue)
+    {
+        return epilogue == HIPBLASLT_EPILOGUE_DEFAULT || epilogue == HIPBLASLT_EPILOGUE_BIAS
+               || epilogue == HIPBLASLT_EPILOGUE_RELU || epilogue == HIPBLASLT_EPILOGUE_RELU_BIAS;
     }
 
     template <typename T>
@@ -788,6 +829,57 @@ namespace
                 }
             }
 
+            // bias[g][i] is added to row i of group g's D; every group shares one vector
+            // unless tc.perGroupBias.
+            hipblasLtEpilogue_t             epilogue = tc.epilogue;
+            std::vector<std::vector<float>> bias(groups);
+            auto                            setEpilogue = [&] {
+                ASSERT_EQ(hipblasLtMatmulDescSetAttribute(
+                              desc, HIPBLASLT_MATMUL_DESC_EPILOGUE, &epilogue, sizeof(epilogue)),
+                          HIPBLAS_STATUS_SUCCESS);
+                if(!hasBias(epilogue))
+                    return;
+                std::uniform_int_distribution<int> dist(-1, 1);
+
+                auto values = [&](int64_t rows) {
+                    std::vector<float> v(size_t(std::max<int64_t>(rows, 1)));
+                    for(auto& x : v)
+                        x = float(dist(rng));
+                    return v;
+                };
+                auto uploadBias = [&](const std::vector<float>& v) {
+                    std::vector<uint16_t> raw(v.size());
+                    for(size_t i = 0; i < v.size(); i++)
+                        raw[i] = fromFloat(tc.type, v[i]);
+                    return keep(upload(raw));
+                };
+                void* biasArg = nullptr;
+                if(tc.perGroupBias)
+                {
+                    std::vector<void*> ptrs(groups);
+                    for(int g = 0; g < groups; g++)
+                    {
+                        bias[g] = values(capM[g]);
+                        ptrs[g] = uploadBias(bias[g]);
+                    }
+                    biasArg = keep(upload(ptrs));
+                }
+                else
+                {
+                    bias.assign(groups, values(*std::max_element(capM.begin(), capM.end())));
+                    biasArg = uploadBias(bias[0]);
+                }
+                int32_t stride = tc.perGroupBias ? 1 : 0;
+                ASSERT_EQ(
+                    hipblasLtMatmulDescSetAttribute(
+                        desc, HIPBLASLT_MATMUL_DESC_BIAS_BATCH_STRIDE, &stride, sizeof(stride)),
+                    HIPBLAS_STATUS_SUCCESS);
+                ASSERT_EQ(hipblasLtMatmulDescSetAttribute(
+                              desc, HIPBLASLT_MATMUL_DESC_BIAS_POINTER, &biasArg, sizeof(biasArg)),
+                          HIPBLAS_STATUS_SUCCESS);
+            };
+            setEpilogue();
+
             ASSERT_EQ(hipblasLtMatmulPreferenceCreate(&pref), HIPBLAS_STATUS_SUCCESS);
             uint64_t wsLimit = kWorkspace;
             ASSERT_EQ(hipblasLtMatmulPreferenceSetAttribute(
@@ -909,9 +1001,16 @@ namespace
                                 acc += a * b;
                             }
                             float expect = alpha[g] * acc + betas[g] * C.at(tc.type, g, i, j);
+                            if(hasBias(epilogue))
+                                expect += bias[g][size_t(i)];
+                            expect = activate(epilogue, expect);
                             float got
                                 = toFloat(tc.type, out[x.offset[g] + size_t(j * x.ld[g] + i)]);
-                            if(got != expect && mismatches++ < 5)
+                            bool match = exactEpilogue(epilogue)
+                                             ? got == expect
+                                             : std::fabs(got - expect)
+                                                   <= 1e-2f * std::max(1.f, std::fabs(expect));
+                            if(!match && mismatches++ < 5)
                                 ADD_FAILURE() << "D(" << i << "," << j << ") = " << got
                                               << ", expected " << expect;
                         }
@@ -926,8 +1025,9 @@ namespace
                 expectD(D, alphas);
             };
             matmulAndCheck();
-            const bool encodable
-                = !tc.misaligned && tc.uniformLdD <= std::numeric_limits<int32_t>::max();
+            const bool encodable = !tc.misaligned
+                                   && tc.uniformLdD <= std::numeric_limits<int32_t>::max()
+                                   && !(tc.perGroupBias && hasBias(epilogue));
             expectLaunchPath(handle, desc, stream, encodable, matmul);
 
             if(tc.replayMixedPaths)
@@ -1048,6 +1148,14 @@ namespace
                 if(tc.callerErrorPending)
                     EXPECT_EQ(hipGetLastError(), hipErrorOutOfMemory)
                         << "the call consumed the caller's error";
+            }
+
+            for(hipblasLtEpilogue_t next : tc.epilogueReruns)
+            {
+                SCOPED_TRACE(testing::Message() << "epilogue " << next);
+                epilogue = next;
+                setEpilogue();
+                matmulAndCheck();
             }
         }
 
@@ -1355,6 +1463,73 @@ namespace
             tc.groups = {{64, 10, 32}, {64, 0, 32}, {64, 77, 16}};
             run(tc);
         }
+        {
+            Case tc;
+            tc.opA      = HIPBLAS_OP_T;
+            tc.epilogue = HIPBLASLT_EPILOGUE_GELU_BIAS;
+            tc.groups   = {{48, 40, 32}, {16, 72, 8}, {96, 8, 64}, {8, 8, 0}};
+            run(tc);
+        }
+    }
+
+    // Bias and activation epilogues with one bias vector for every group, which native
+    // arguments can encode. A group with K = 0 gets the activation of beta * C plus the bias.
+    TEST_F(GroupedMatmul, smoke_EpiloguesWithSharedBias)
+    {
+        for(hipblasLtEpilogue_t epilogue : {HIPBLASLT_EPILOGUE_BIAS,
+                                            HIPBLASLT_EPILOGUE_RELU,
+                                            HIPBLASLT_EPILOGUE_RELU_BIAS,
+                                            HIPBLASLT_EPILOGUE_GELU,
+                                            HIPBLASLT_EPILOGUE_GELU_BIAS,
+                                            HIPBLASLT_EPILOGUE_SWISH_EXT,
+                                            HIPBLASLT_EPILOGUE_SWISH_BIAS_EXT})
+        {
+            SCOPED_TRACE(testing::Message() << "epilogue " << epilogue);
+            Case tc;
+            tc.opA      = HIPBLAS_OP_T;
+            tc.epilogue = epilogue;
+            tc.groups   = {{48, 40, 32}, {16, 72, 8}, {0, 16, 16}, {96, 8, 64}, {24, 24, 0}};
+            run(tc);
+        }
+    }
+
+    // Per-group bias pointers (BIAS_BATCH_STRIDE 1), which native arguments cannot encode.
+    TEST_F(GroupedMatmul, smoke_EpiloguesWithPerGroupBias)
+    {
+        for(hipblasLtEpilogue_t epilogue : {HIPBLASLT_EPILOGUE_BIAS,
+                                            HIPBLASLT_EPILOGUE_RELU_BIAS,
+                                            HIPBLASLT_EPILOGUE_GELU_BIAS,
+                                            HIPBLASLT_EPILOGUE_SWISH_BIAS_EXT})
+        {
+            SCOPED_TRACE(testing::Message() << "epilogue " << epilogue);
+            Case tc;
+            tc.opA          = HIPBLAS_OP_T;
+            tc.epilogue     = epilogue;
+            tc.perGroupBias = true;
+            tc.groups       = {{48, 40, 32}, {16, 72, 8}, {0, 16, 16}, {96, 8, 64}, {24, 24, 0}};
+            run(tc);
+        }
+    }
+
+    // The launch cached on the descriptor is rebuilt for a new epilogue, and each call reads
+    // the bias pointer it is given, while the shapes change too.
+    TEST_F(GroupedMatmul, smoke_EpilogueAndBiasChangeBetweenCalls)
+    {
+        for(bool perGroup : {false, true})
+        {
+            SCOPED_TRACE(testing::Message() << "per-group bias " << perGroup);
+            Case tc;
+            tc.opA            = HIPBLAS_OP_T;
+            tc.epilogue       = HIPBLASLT_EPILOGUE_RELU_BIAS;
+            tc.perGroupBias   = perGroup;
+            tc.groups         = {{64, 64, 32}, {48, 32, 64}, {96, 80, 16}, {32, 16, 32}};
+            tc.reruns         = {{{16, 64, 8}, {48, 0, 64}, {5, 3, 0}, {32, 16, 31}}};
+            tc.epilogueReruns = {HIPBLASLT_EPILOGUE_RELU_BIAS,
+                                 HIPBLASLT_EPILOGUE_BIAS,
+                                 HIPBLASLT_EPILOGUE_GELU_BIAS,
+                                 HIPBLASLT_EPILOGUE_RELU};
+            run(tc);
+        }
     }
 
     // Native arguments cannot encode an array that is not 4-byte aligned, so these calls pack
@@ -1385,11 +1560,17 @@ namespace
     {
         if(!onArch("gfx942") && !onArch("gfx950"))
             GTEST_SKIP() << "native grouped arguments are for gfx942 and gfx950";
-        Case tc;
-        tc.opA             = HIPBLAS_OP_T;
-        tc.nativeCandidate = true;
-        tc.groups          = {{48, 40, 32}, {16, 72, 8}, {96, 8, 64}};
-        run(tc);
+        for(hipblasLtEpilogue_t epilogue :
+            {HIPBLASLT_EPILOGUE_DEFAULT, HIPBLASLT_EPILOGUE_RELU_BIAS})
+        {
+            SCOPED_TRACE(testing::Message() << "epilogue " << epilogue);
+            Case tc;
+            tc.opA             = HIPBLAS_OP_T;
+            tc.nativeCandidate = true;
+            tc.epilogue        = epilogue;
+            tc.groups          = {{48, 40, 32}, {16, 72, 8}, {96, 8, 64}};
+            run(tc);
+        }
     }
 
     // Each launch of a graph keeps the arguments it was captured with, though the calls
@@ -2517,13 +2698,40 @@ namespace
         // A scale type other than FP32.
         EXPECT_EQ(heuristic(makeDesc(HIPBLAS_COMPUTE_16F, HIP_R_16F), lay, lay, lay, pref),
                   HIPBLAS_STATUS_INVALID_VALUE);
-        // An epilogue.
-        auto                epiDesc = makeDesc(HIPBLAS_COMPUTE_32F, HIP_R_32F);
-        hipblasLtEpilogue_t relu    = HIPBLASLT_EPILOGUE_RELU;
+        // An epilogue with an aux output or a gradient, or another activation.
+        for(hipblasLtEpilogue_t epilogue : {HIPBLASLT_EPILOGUE_RELU_AUX,
+                                            HIPBLASLT_EPILOGUE_GELU_AUX_BIAS,
+                                            HIPBLASLT_EPILOGUE_DRELU,
+                                            HIPBLASLT_EPILOGUE_BGRADA,
+                                            HIPBLASLT_EPILOGUE_CLAMP_EXT})
+        {
+            SCOPED_TRACE(testing::Message() << "epilogue " << epilogue);
+            auto epiDesc = makeDesc(HIPBLAS_COMPUTE_32F, HIP_R_32F);
+            EXPECT_EQ(hipblasLtMatmulDescSetAttribute(
+                          epiDesc, HIPBLASLT_MATMUL_DESC_EPILOGUE, &epilogue, sizeof(epilogue)),
+                      HIPBLAS_STATUS_SUCCESS);
+            EXPECT_EQ(heuristic(epiDesc, lay, lay, lay, pref), HIPBLAS_STATUS_INVALID_VALUE);
+        }
+        // A bias batch stride other than 0 or 1.
+        auto                biasDesc   = makeDesc(HIPBLAS_COMPUTE_32F, HIP_R_32F);
+        hipblasLtEpilogue_t biasEpi    = HIPBLASLT_EPILOGUE_RELU_BIAS;
+        int32_t             biasStride = 2;
         EXPECT_EQ(hipblasLtMatmulDescSetAttribute(
-                      epiDesc, HIPBLASLT_MATMUL_DESC_EPILOGUE, &relu, sizeof(relu)),
+                      biasDesc, HIPBLASLT_MATMUL_DESC_EPILOGUE, &biasEpi, sizeof(biasEpi)),
                   HIPBLAS_STATUS_SUCCESS);
-        EXPECT_EQ(heuristic(epiDesc, lay, lay, lay, pref), HIPBLAS_STATUS_INVALID_VALUE);
+        auto setBiasStride = [&] {
+            EXPECT_EQ(hipblasLtMatmulDescSetAttribute(biasDesc,
+                                                      HIPBLASLT_MATMUL_DESC_BIAS_BATCH_STRIDE,
+                                                      &biasStride,
+                                                      sizeof(biasStride)),
+                      HIPBLAS_STATUS_SUCCESS);
+        };
+        setBiasStride();
+        EXPECT_EQ(heuristic(biasDesc, lay, lay, lay, pref), HIPBLAS_STATUS_INVALID_VALUE);
+        // The heuristic takes a bias epilogue without the bias pointer, hipblasLtMatmul does not.
+        biasStride = 1;
+        setBiasStride();
+        EXPECT_EQ(heuristic(biasDesc, lay, lay, lay, pref), HIPBLAS_STATUS_SUCCESS);
         // A pointer mode other than host or device.
         auto                   vecDesc = makeDesc(HIPBLAS_COMPUTE_32F, HIP_R_32F);
         hipblasLtPointerMode_t vecMode = HIPBLASLT_POINTER_MODE_ALPHA_DEVICE_VECTOR_BETA_HOST;
@@ -2547,9 +2755,12 @@ namespace
         float                 alpha = 1.f, beta = 0.f;
         void*                 fake = reinterpret_cast<void*>(0x1000);
         hipblasLtMatmulAlgo_t algo{};
-        auto matmul = [&](hipblasLtMatrixLayout_t l, const void* a, void* workspace) {
+        auto                  matmul = [&](hipblasLtMatrixLayout_t l,
+                          const void*             a,
+                          void*                   workspace,
+                          hipblasLtMatmulDesc_t   d = nullptr) {
             return hipblasLtMatmul(handle,
-                                   desc,
+                                   d ? d : desc,
                                    &alpha,
                                    a,
                                    l,
@@ -2571,6 +2782,8 @@ namespace
         EXPECT_EQ(matmul(lay, nullptr, fake), HIPBLAS_STATUS_INVALID_VALUE);
         // No workspace for the records.
         EXPECT_EQ(matmul(lay, fake, nullptr), HIPBLAS_STATUS_INVALID_VALUE);
+        // A bias epilogue without the bias pointer.
+        EXPECT_EQ(matmul(lay, fake, fake, biasDesc), HIPBLAS_STATUS_INVALID_VALUE);
 
         for(auto d : descs)
             hipblasLtMatmulDescDestroy(d);
